@@ -1390,4 +1390,139 @@ mod tests {
         let e = load_store(&evil.0).unwrap_err();
         assert!(e.contains("inside OUMOUM_DATA_DIR"), "{e}");
     }
+
+    // ── against a live admin backend (run by hand) ──────────────────────
+
+    /// Mimir's routes against a real Mega Care admin, e.g. dev:
+    ///
+    /// ```text
+    /// OUMOUM_E2E_PORTAL_URL=… OUMOUM_E2E_PORTAL_KEY=… cargo test -p ro-ai-bridge --lib \
+    ///   routes::oumoum::tests::live_admin_round_trip -- --ignored --exact
+    /// ```
+    ///
+    /// It stores one test record (kiosk_id `mimir-e2e-test`) and always
+    /// deletes it at the end; two more requests are refused by the admin
+    /// and store nothing. Prints status codes only, never the key.
+    #[tokio::test]
+    #[ignore = "needs OUMOUM_E2E_PORTAL_URL and OUMOUM_E2E_PORTAL_KEY; writes to that admin"]
+    async fn live_admin_round_trip() {
+        let env = |k: &str| {
+            std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| panic!("{k} not set"))
+        };
+        let portal = MegaCarePortal::new(reqwest::Client::new(), Some(env("OUMOUM_E2E_PORTAL_URL")), Some(env("OUMOUM_E2E_PORTAL_KEY")));
+        let dir = data_dir();
+        let model = Arc::new(FakeModel { reply: Ok("osa-danger".into()), delay: Duration::ZERO, calls: AtomicUsize::new(0) });
+        let plain = "https://liff.example/booking";
+        let state = Arc::new(Oumoum::new(vec![key_hash()], load_store(&dir.0), model, Arc::new(portal), Some(plain.into())));
+        let app: Router = router(state);
+        let send = |method: &'static str, path: String, body: Option<Value>| {
+            let app = app.clone();
+            async move { call(&app, method, &path, body, AUTH).await }
+        };
+
+        let mut failures: Vec<String> = Vec::new();
+        let mut check = |ok: bool, what: String| {
+            println!("{} {what}", if ok { "PASS" } else { "FAIL" });
+            if !ok {
+                failures.push(what);
+            }
+        };
+
+        // 1. Every package a rule can pick is listed on this admin.
+        for (items_str, low, high, rule) in [
+            ("S0 T0 O0 P0 B0 A0 N0 G0", 0, 0, "R1-low"),
+            ("S1 T1 O1 P0 B0 A0 N0 G0", 3, 3, "R2-witnessed-apnea"),
+            ("S1 T1 O0 P1 B0 A1 N0 G1", 5, 5, "R3-high"),
+            ("S1 T1 O0 P1 B0 A0 N0 G0", 3, 3, "R4-mid"),
+        ] {
+            let body = json!({"score_low": low, "score_high": high, "items": items(items_str)});
+            let (code, v) = send("POST", "/recommend".into(), Some(body)).await;
+            let priced = v["data"]["packages"].as_array().is_some_and(|ps| ps.iter().all(|p| p["price_thb"].is_i64()));
+            check(
+                code == StatusCode::OK && v["status"] == "ok" && v["data"]["rule_id"] == rule && priced,
+                format!("recommend {rule}: {code} {} packages={}", v["status"], v["data"]["packages"].as_array().map_or(0, Vec::len)),
+            );
+        }
+
+        // 2. Store a screening; the same submission again gives the same receipt.
+        let now = Utc::now().with_timezone(&chrono::FixedOffset::east_opt(7 * 3600).unwrap());
+        let screening_at = |submission: &str, consented: chrono::DateTime<chrono::FixedOffset>| {
+            let mut b = screening_body();
+            b["submission_id"] = json!(submission);
+            b["consented_at"] = json!(consented.to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
+            b["kiosk_id"] = json!("mimir-e2e-test");
+            b["consent_version"] = json!("mimir-e2e-test");
+            b
+        };
+        let submission = uuid::Uuid::new_v4().to_string();
+        let body = screening_at(&submission, now);
+        let (code, first) = send("POST", "/screenings".into(), Some(body.clone())).await;
+        let record_id = first["data"]["record_id"].as_str().map(str::to_string);
+        let code_ok = first["data"]["code"]
+            .as_str()
+            .is_some_and(|c| c.len() == 4 && c.chars().all(|ch| "23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(ch)));
+        check(
+            code == StatusCode::OK
+                && first["status"] == "ok"
+                && record_id.as_deref().is_some_and(|id| id.starts_with("ks_") && screening::is_path_id(id))
+                && code_ok
+                && first["data"]["delete_after"].is_string(),
+            format!("store: {code} {} record_id={:?} code={}", first["status"], record_id, first["data"]["code"]),
+        );
+        let Some(record_id) = record_id else {
+            panic!("nothing stored, so nothing to clean up; see the FAIL lines above");
+        };
+
+        let (code, again) = send("POST", "/screenings".into(), Some(body.clone())).await;
+        check(code == StatusCode::OK && again["data"] == first["data"], format!("same submission again: {code} same receipt={}", again["data"] == first["data"]));
+
+        let mut changed = body.clone();
+        changed["consent_version"] = json!("mimir-e2e-test-2");
+        let (code, v) = send("POST", "/screenings".into(), Some(changed)).await;
+        check(code == StatusCode::CONFLICT && v["data"]["stored"] == false, format!("same submission, other body: {code} stored={}", v["data"]["stored"]));
+
+        // 3. Refused by the admin, nothing stored: consent too old, B against the BMI.
+        let (code, v) = send("POST", "/screenings".into(), Some(screening_at(&uuid::Uuid::new_v4().to_string(), now - chrono::Duration::hours(25)))).await;
+        check(code == StatusCode::BAD_REQUEST && v["data"]["stored"] == false, format!("consent 25 h old: {code} stored={}", v["data"]["stored"]));
+        let mut heavy = screening_at(&uuid::Uuid::new_v4().to_string(), now);
+        heavy["weight_kg"] = json!(120.0); // BMI 41.5 at 170 cm, so B must be 1
+        let (code, v) = send("POST", "/screenings".into(), Some(heavy)).await;
+        check(code == StatusCode::BAD_REQUEST && v["data"]["stored"] == false, format!("B=0 at BMI 41.5: {code} stored={}", v["data"]["stored"]));
+
+        // 4. Handoff: a ref and the admin's LIFF link carrying it.
+        let handoff = json!({"score_low": 4, "score_high": 5, "items": body["items"], "package_id": recommend::PKG_HOME_TEST_WITH_DOCTOR,
+                             "rule_id": "R3-high", "kiosk_id": "mimir-e2e-test", "record_id": record_id});
+        let (code, v) = send("POST", "/handoff".into(), Some(handoff.clone())).await;
+        let reference = v["data"]["ref"].as_str().unwrap_or("");
+        let link = v["data"]["booking_url"].as_str().unwrap_or("");
+        check(
+            code == StatusCode::OK
+                && v["status"] == "ok"
+                && !reference.is_empty()
+                && link.contains(&format!("kiosk_ref={reference}"))
+                && link.contains("src=kiosk_oumoum")
+                && v["data"]["expires_at"].is_string(),
+            format!("handoff: {code} {} ref={} link has ref={}", v["status"], !reference.is_empty(), link.contains(reference)),
+        );
+
+        // 5. Delete (always runs), then everything about the record is gone.
+        let (code, v) = send("DELETE", format!("/screenings/{record_id}"), None).await;
+        let deleted = code == StatusCode::OK && v["data"]["deleted"] == true;
+        check(deleted, format!("delete {record_id}: {code} deleted={}", v["data"]["deleted"]));
+        let (code, v) = send("DELETE", format!("/screenings/{record_id}"), None).await;
+        check(code == StatusCode::OK && v["data"]["deleted"] == false, format!("delete again: {code} deleted={}", v["data"]["deleted"]));
+        let (code, v) = send("POST", "/screenings".into(), Some(body)).await;
+        check(
+            code == StatusCode::GONE && v["data"]["deleted"] == true && v["data"]["stored"] == false,
+            format!("same submission after delete: {code} {}", v["data"]),
+        );
+        let (code, v) = send("POST", "/handoff".into(), Some(handoff)).await;
+        check(
+            code == StatusCode::OK && v["status"] == "partial" && v["data"]["booking_url"] == plain,
+            format!("handoff after delete: {code} {}", v["status"]),
+        );
+
+        assert!(deleted, "record {record_id} may still be on the admin; delete it by hand");
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
 }
