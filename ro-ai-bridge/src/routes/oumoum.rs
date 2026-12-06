@@ -224,6 +224,18 @@ impl Portal for MegaCarePortal {
     }
 }
 
+/// Heimdall's chat endpoint. HEIMDALL_API_URL is set both with `/v1` (the
+/// cluster manifest, most Mimir routes) and without it (llm_provider); take
+/// either.
+fn chat_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
 // ── what the knowledge catalog shows ────────────────────────────────────
 
 /// Whether the card set loaded, for the row in /api/v1/knowledge/shared.
@@ -330,7 +342,7 @@ impl Oumoum {
         let base = env("HEIMDALL_API_URL").unwrap_or_else(|| "http://localhost:3000".into());
         let model = Heimdall {
             http: http.clone(),
-            url: format!("{}/v1/chat/completions", base.trim_end_matches('/')),
+            url: chat_url(&base),
             key: env("HEIMDALL_API_KEY"),
             model: env("OUMOUM_MODEL").unwrap_or_else(|| matcher::MODEL.into()),
         };
@@ -1389,6 +1401,13 @@ mod tests {
         )]);
         let e = load_store(&evil.0).unwrap_err();
         assert!(e.contains("inside OUMOUM_DATA_DIR"), "{e}");
+    }
+
+    #[test]
+    fn the_heimdall_url_works_with_or_without_v1() {
+        for base in ["http://host.docker.internal:8080/v1", "http://host.docker.internal:8080/v1/", "http://host.docker.internal:8080"] {
+            assert_eq!(chat_url(base), "http://host.docker.internal:8080/v1/chat/completions", "{base}");
+        }
     }
 
     // ── against a live admin backend (run by hand) ──────────────────────
