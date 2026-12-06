@@ -8,7 +8,8 @@
 //!       every problem, exit 1 if any.
 //!   oumoum_kb pack DIR OUT
 //!       Check, then write kb.json and only the quoted chunks to OUT (what
-//!       gets deployed).
+//!       gets deployed). OUT is flat, one `<source id>.chunks.json` per
+//!       source, so it fits a Kubernetes ConfigMap mounted as a directory.
 //!   oumoum_kb eval DIR CASES --llm URL [--model NAME]
 //!       Run each case question through the same rules and prompt as
 //!       /api/v1/oumoum/ask and compare with the expected pick (a card id,
@@ -136,18 +137,32 @@ fn pack(dir: &Path, out: &Path) -> Result<(), String> {
     check(dir)?;
     let kb_text = std::fs::read_to_string(dir.join("kb.json")).map_err(|e| e.to_string())?;
     let kb: KbFile = serde_json::from_str(&kb_text).map_err(|e| e.to_string())?;
+    let mut kb_json: Value = serde_json::from_str(&kb_text).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    std::fs::write(out.join("kb.json"), &kb_text).map_err(|e| e.to_string())?;
-    for s in &kb.sources {
+    for (i, s) in kb.sources.iter().enumerate() {
         let text = std::fs::read_to_string(dir.join(&s.chunks)).map_err(|e| format!("{}: {e}", s.chunks))?;
         let mut file_json: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         let file: ChunkFile = serde_json::from_value(file_json.clone()).map_err(|e| e.to_string())?;
         let kept = snapshot::pack(&kb, &file);
         file_json["chunks"] = serde_json::to_value(&kept).map_err(|e| e.to_string())?;
-        write_json(&out.join(&s.chunks), &file_json)?;
-        println!("{}: kept {} of {} chunks", s.chunks, kept.len(), file.chunks.len());
+        let flat = flat_name(&s.id)?;
+        write_json(&out.join(&flat), &file_json)?;
+        kb_json["sources"][i]["chunks"] = Value::String(flat.clone());
+        println!("{} -> {flat}: kept {} of {} chunks", s.chunks, kept.len(), file.chunks.len());
     }
+    write_json(&out.join("kb.json"), &kb_json)?;
     check(out)
+}
+
+/// A ConfigMap key: letters, digits, `-`, `_`, `.`.
+fn flat_name(source_id: &str) -> Result<String, String> {
+    let ok = !source_id.is_empty()
+        && !source_id.starts_with('.')
+        && source_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    if !ok {
+        return Err(format!("source id {source_id:?} cannot name a flat file"));
+    }
+    Ok(format!("{source_id}.chunks.json"))
 }
 
 fn write_json(path: &Path, v: &Value) -> Result<(), String> {
