@@ -1,0 +1,70 @@
+{
+  "_comment": "Prices are placeholders (1111, 222), not Mega Care's; real ones come from the admin portal. An unsure answer makes the score 4-5; the rules use the top, so high risk: home test first.",
+  "input": {
+    "score_low": 4,
+    "score_high": 5,
+    "items": {
+      "S": 1,
+      "T": 1,
+      "O": 0,
+      "P": null,
+      "B": 0,
+      "A": 1,
+      "N": 0,
+      "G": 1
+    }
+  },
+  "portal_packages": [
+    {
+      "id": "SLEEP CHECK PLUS",
+      "label": "SLEEP CHECK PLUS",
+      "type": "Type 3",
+      "price": 1111,
+      "price_max": null,
+      "price_note": null,
+      "active": true
+    },
+    {
+      "id": "Doctor Consultation",
+      "label": "ปรึกษาแพทย์ (Doctor Consultation)",
+      "type": "Telemed",
+      "price": 222,
+      "price_max": null,
+      "price_note": null,
+      "active": true
+    }
+  ],
+  "expected_output": {
+    "tool_name": "oumoum_recommend",
+    "status": "ok",
+    "data": {
+      "primary": "packages",
+      "rule_id": "R3-high",
+      "say": "จากคะแนนของคุณ อุ้มอุ้มแนะนำตรวจการนอนที่บ้านค่ะ",
+      "packages": [
+        {
+          "id": "SLEEP CHECK PLUS",
+          "label": "SLEEP CHECK PLUS",
+          "type": "Type 3",
+          "price_thb": 1111,
+          "price_max_thb": null,
+          "price_note": null,
+          "why": "คะแนนอยู่ในกลุ่มเสี่ยงสูง ตรวจที่บ้าน 1 คืน แล้วคุยกับแพทย์เรื่องผลตรวจ"
+        },
+        {
+          "id": "Doctor Consultation",
+          "label": "ปรึกษาแพทย์ (Doctor Consultation)",
+          "type": "Telemed",
+          "price_thb": 222,
+          "price_max_thb": null,
+          "price_note": null,
+          "why": "ถ้าอยากคุยกับแพทย์ด้านการนอนก่อน แล้วค่อยเลือกวิธีตรวจ"
+        }
+      ],
+      "packages_read_at": "2026-12-06T14:00:00+00:00",
+      "stale": false
+    },
+    "sources": [],
+    "latency_ms": 40
+  }
+}

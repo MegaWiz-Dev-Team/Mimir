@@ -1,0 +1,59 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://mimir.asgard/skills/oumoum-screening/schema.json",
+  "title": "ToolResult",
+  "description": "oumoum_screening — POST /api/v1/oumoum/screenings and DELETE /api/v1/oumoum/screenings/{record_id}. Headers: X-Tenant-Id: megacare, Authorization: Bearer <kiosk key>. Mega Care admin API contract.",
+  "type": "object",
+  "required": ["tool_name", "status", "data", "sources", "latency_ms"],
+  "properties": {
+    "tool_name": { "const": "oumoum_screening" },
+    "status": { "type": "string", "enum": ["ok", "error"] },
+    "data": {
+      "oneOf": [
+        { "type": "object", "required": ["record_id", "code", "delete_after"],
+          "properties": { "record_id": { "type": "string" }, "code": { "type": "string", "pattern": "^[2-9A-HJ-NP-Z]{4}$" },
+                          "delete_after": { "type": "string", "format": "date-time" } } },
+        { "type": "object", "required": ["deleted"], "properties": { "deleted": { "type": "boolean" } } },
+        { "type": "object", "required": ["stored"],
+          "properties": { "stored": { "type": ["boolean", "null"], "description": "false = nothing stored; null = unknown" },
+                          "deleted": { "const": true } } }
+      ]
+    },
+    "sources": { "type": "array", "maxItems": 0 },
+    "latency_ms": { "type": "integer", "minimum": 0 },
+    "error_message": { "type": "string" }
+  },
+  "definitions": {
+    "Yn3": { "type": "string", "enum": ["yes", "no", "unsure"] },
+    "Item": { "enum": [0, 1, null] },
+    "SkillInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["submission_id", "consent_version", "consented_at", "kiosk_id", "answers", "weight_kg", "height_cm", "score_low", "score_high", "items"],
+      "properties": {
+        "submission_id": { "type": "string", "description": "uuid v4, made by the kiosk once per person at consent" },
+        "consent_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "consented_at": { "type": "string", "format": "date-time" },
+        "kiosk_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,40}$" },
+        "answers": {
+          "type": "object", "additionalProperties": false, "required": ["S", "T", "O", "P", "A", "G"],
+          "properties": {
+            "S": { "$ref": "#/definitions/Yn3" }, "T": { "$ref": "#/definitions/Yn3" },
+            "O": { "$ref": "#/definitions/Yn3" }, "P": { "$ref": "#/definitions/Yn3" },
+            "A": { "enum": ["yes", "no"] }, "G": { "enum": ["male", "female"] }
+          }
+        },
+        "weight_kg": { "type": ["number", "null"] },
+        "height_cm": { "type": ["number", "null"] },
+        "score_low": { "type": "integer", "minimum": 0, "maximum": 8 },
+        "score_high": { "type": "integer", "minimum": 0, "maximum": 8 },
+        "items": {
+          "type": "object", "additionalProperties": false, "required": ["S", "T", "O", "P", "B", "A", "N", "G"],
+          "properties": { "S": { "$ref": "#/definitions/Item" }, "T": { "$ref": "#/definitions/Item" }, "O": { "$ref": "#/definitions/Item" },
+                          "P": { "$ref": "#/definitions/Item" }, "B": { "$ref": "#/definitions/Item" }, "A": { "$ref": "#/definitions/Item" },
+                          "N": { "$ref": "#/definitions/Item" }, "G": { "$ref": "#/definitions/Item" } }
+        }
+      }
+    }
+  }
+}

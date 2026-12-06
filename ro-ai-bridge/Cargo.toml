@@ -9,7 +9,8 @@ members = [
     "ro-ai-domain-game",
     "ro-ai-domain-medical",
     "skuggi-core",
-    "mimir-text-metrics"
+    "mimir-text-metrics",
+    "mimir-oumoum"
 ]
 resolver = "2"
 
@@ -44,6 +45,7 @@ mimir-core-ai = { version = "0.2.3", path = "mimir-core-ai" }
 skuggi-core = { version = "0.2", path = "skuggi-core" }
 ro-ai-domain-game = { version = "0.1.0", path = "ro-ai-domain-game" }
 ro-ai-domain-medical = { version = "0.1.0", path = "ro-ai-domain-medical" }
+mimir-oumoum = { version = "0.1.0", path = "mimir-oumoum" }
 async-stream = "0.3.6"
 rust-s3 = { workspace = true }
 sha2 = { workspace = true }

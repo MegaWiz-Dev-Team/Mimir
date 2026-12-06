@@ -1,0 +1,10 @@
+[package]
+name = "mimir-oumoum"
+version = "0.1.0"
+edition = "2021"
+description = "Oum Oum (อุ้มอุ้ม) — Mega Care's kiosk nurse agent: OSA knowledge cards and fixed package rules. Pure logic, no I/O."
+license = "AGPL-3.0-only"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true

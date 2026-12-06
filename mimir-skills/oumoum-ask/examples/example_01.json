@@ -1,0 +1,34 @@
+{
+  "_comment": "A spoken question the rules cannot answer goes to the model, which picks a card. Uses the made-up fixture set in ro-ai-bridge/mimir-oumoum/tests/fixtures/ (kb_version fixture-1).",
+  "input": {
+    "question": "ถ้าไม่รักษาจะเป็นอะไรไหม",
+    "lang": "th"
+  },
+  "model_reply": "osa-danger",
+  "expected_output": {
+    "tool_name": "oumoum_ask",
+    "status": "ok",
+    "data": {
+      "kind": "answer",
+      "answer": "ถ้าไม่รักษา จะง่วงกลางวันและเสี่ยงความดันสูงขึ้น ข่าวดีคือรักษาได้ค่ะ",
+      "card_id": "osa-danger",
+      "topic": "หยุดหายใจขณะหลับอันตรายไหม",
+      "next": [
+        {
+          "card_id": "osa-treat",
+          "label": "รักษาอย่างไร"
+        }
+      ],
+      "kb_version": "fixture-1"
+    },
+    "sources": [
+      {
+        "id": "test-guideline",
+        "type": "guideline",
+        "title": "แนวทางทดสอบ (ข้อมูลสมมติ ไม่ใช่เนื้อหาจริง)",
+        "chunk_id": "1"
+      }
+    ],
+    "latency_ms": 1450
+  }
+}

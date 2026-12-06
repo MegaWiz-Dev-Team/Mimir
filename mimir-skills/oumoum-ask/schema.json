@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://mimir.asgard/skills/oumoum-ask/schema.json",
+  "title": "ToolResult",
+  "description": "oumoum_ask — POST /api/v1/oumoum/ask. Headers: X-Tenant-Id: megacare, Authorization: Bearer <kiosk key>.",
+  "type": "object",
+  "required": ["tool_name", "status", "data", "sources", "latency_ms"],
+  "properties": {
+    "tool_name": { "type": "string", "enum": ["oumoum_ask", "oumoum_starters"] },
+    "status": { "type": "string", "enum": ["ok", "error"] },
+    "data": {
+      "oneOf": [
+        { "$ref": "#/definitions/AskData" },
+        { "$ref": "#/definitions/StartersData" },
+        { "type": "object", "maxProperties": 0, "description": "status=error" }
+      ]
+    },
+    "sources": { "type": "array", "items": { "$ref": "#/definitions/Source" } },
+    "latency_ms": { "type": "integer", "minimum": 0 },
+    "error_message": { "type": "string", "description": "Present only when status=error" }
+  },
+  "definitions": {
+    "SkillInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lang"],
+      "properties": {
+        "question": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "card_id": { "type": "string", "pattern": "^[a-z0-9-]{2,40}$" },
+        "lang": { "type": "string", "enum": ["th"] }
+      },
+      "oneOf": [
+        { "required": ["question"], "not": { "required": ["card_id"] } },
+        { "required": ["card_id"], "not": { "required": ["question"] } }
+      ]
+    },
+    "NextRef": {
+      "type": "object",
+      "required": ["card_id", "label"],
+      "properties": {
+        "card_id": { "type": "string" },
+        "label": { "type": "string", "maxLength": 24 }
+      }
+    },
+    "AskData": {
+      "type": "object",
+      "required": ["kind", "answer", "card_id", "topic", "next", "kb_version"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["answer", "not_in_kb", "refuse", "emergency"] },
+        "answer": { "type": "string", "description": "Spoken and shown; ends with ค่ะ" },
+        "card_id": { "type": ["string", "null"] },
+        "topic": { "type": ["string", "null"] },
+        "next": { "type": "array", "items": { "$ref": "#/definitions/NextRef" } },
+        "kb_version": { "type": "string" }
+      }
+    },
+    "StartersData": {
+      "type": "object",
+      "required": ["next", "kb_version"],
+      "properties": {
+        "next": { "type": "array", "items": { "$ref": "#/definitions/NextRef" }, "maxItems": 4 },
+        "kb_version": { "type": "string" }
+      }
+    },
+    "Source": {
+      "type": "object",
+      "required": ["id", "type", "title"],
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string", "enum": ["guideline", "manual"] },
+        "title": { "type": "string" },
+        "chunk_id": { "type": "string" }
+      }
+    }
+  }
+}

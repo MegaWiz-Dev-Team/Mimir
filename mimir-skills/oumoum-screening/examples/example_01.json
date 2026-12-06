@@ -1,0 +1,43 @@
+{
+  "_comment": "Stored. The admin issues the code the kiosk shows at the end; the record is deleted after 90 days. Placeholder values.",
+  "input": {
+    "submission_id": "3f1c2b9e-8d47-4a1b-9c2e-5f6a7b8c9d0e",
+    "consent_version": "oumoum-consent-2026-12-06",
+    "consented_at": "2026-12-06T15:40:00+07:00",
+    "kiosk_id": "neckcheck-kiosk-1",
+    "answers": {
+      "S": "yes",
+      "T": "yes",
+      "O": "unsure",
+      "P": "no",
+      "A": "yes",
+      "G": "male"
+    },
+    "weight_kg": 82.5,
+    "height_cm": 170.0,
+    "score_low": 4,
+    "score_high": 5,
+    "items": {
+      "S": 1,
+      "T": 1,
+      "O": null,
+      "P": 0,
+      "B": 0,
+      "A": 1,
+      "N": 0,
+      "G": 1
+    }
+  },
+  "shape_ok": true,
+  "expected_output": {
+    "tool_name": "oumoum_screening",
+    "status": "ok",
+    "data": {
+      "record_id": "ks_EXAMPLE01",
+      "code": "7KQ4",
+      "delete_after": "2027-03-06T08:40:00Z"
+    },
+    "sources": [],
+    "latency_ms": 380
+  }
+}

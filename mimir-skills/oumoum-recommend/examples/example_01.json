@@ -1,0 +1,32 @@
+{
+  "_comment": "Score 0-2 is low risk: knowledge first, no package, the portal is not called.",
+  "input": {
+    "score_low": 1,
+    "score_high": 1,
+    "items": {
+      "S": 1,
+      "T": 0,
+      "O": 0,
+      "P": 0,
+      "B": 0,
+      "A": 0,
+      "N": 0,
+      "G": 0
+    }
+  },
+  "portal_packages": [],
+  "expected_output": {
+    "tool_name": "oumoum_recommend",
+    "status": "ok",
+    "data": {
+      "primary": "knowledge",
+      "rule_id": "R1-low",
+      "say": "คะแนนของคุณอยู่ในกลุ่มเสี่ยงต่ำ ถ้ายังกรนดังหรือง่วงกลางวันบ่อย ถามอุ้มอุ้มเรื่องโรคนี้ได้เลยค่ะ",
+      "packages": [],
+      "packages_read_at": null,
+      "stale": false
+    },
+    "sources": [],
+    "latency_ms": 1
+  }
+}

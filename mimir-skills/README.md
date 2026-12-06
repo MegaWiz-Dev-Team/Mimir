@@ -29,6 +29,8 @@ mimir-skills/
 
 `status` values: `ok` | `partial` | `error`
 
+`sources[].type` adds `guideline` and `manual` for the Oum Oum skills.
+
 ## Adding a New Skill
 
 1. Copy `_template/` to `<new-skill-name>/`
@@ -46,3 +48,7 @@ mimir-skills/
 | `clinical-trial-matching` | S2 | pending |
 | `differential-diagnosis` | S2 | pending |
 | `cpic-pharmacogenomics` | S2 | pending |
+| `oumoum-ask` (+ starters) | api 1.12.0 | built, not deployed — served by mimir-api `/api/v1/oumoum`, not Hermodr |
+| `oumoum-recommend` | api 1.12.0 | built, not deployed |
+| `oumoum-handoff` | api 1.12.0 | built, not deployed (Mega Care admin API) |
+| `oumoum-screening` | api 1.12.0 | built, not deployed (Mega Care admin API) |

@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://mimir.asgard/skills/oumoum-handoff/schema.json",
+  "title": "ToolResult",
+  "description": "oumoum_handoff — POST /api/v1/oumoum/handoff. Headers: X-Tenant-Id: megacare, Authorization: Bearer <kiosk key>.",
+  "type": "object",
+  "required": ["tool_name", "status", "data", "sources", "latency_ms"],
+  "properties": {
+    "tool_name": { "const": "oumoum_handoff" },
+    "status": { "type": "string", "enum": ["ok", "partial", "error"] },
+    "data": {
+      "oneOf": [
+        { "$ref": "#/definitions/HandoffData" },
+        { "type": "object", "maxProperties": 0, "description": "status=error" }
+      ]
+    },
+    "sources": { "type": "array", "maxItems": 0 },
+    "latency_ms": { "type": "integer", "minimum": 0 },
+    "error_message": { "type": "string", "description": "Why the score was not handed over (partial) or the error" }
+  },
+  "definitions": {
+    "SkillInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["score_low", "score_high", "items", "package_id", "rule_id", "kiosk_id"],
+      "properties": {
+        "score_low": { "type": "integer", "minimum": 0, "maximum": 8 },
+        "score_high": { "type": "integer", "minimum": 0, "maximum": 8 },
+        "items": { "$ref": "../oumoum-recommend/schema.json#/definitions/SkillInput/properties/items" },
+        "package_id": { "type": "string" },
+        "rule_id": { "type": "string" },
+        "kiosk_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,40}$" },
+        "record_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$", "description": "From oumoum-screening; absent = nothing stored, nothing sent" }
+      }
+    },
+    "HandoffData": {
+      "type": "object",
+      "required": ["ref", "booking_url", "expires_at"],
+      "properties": {
+        "ref": { "type": ["string", "null"], "description": "null = not handed over (partial)" },
+        "booking_url": { "type": "string", "format": "uri" },
+        "expires_at": { "type": ["string", "null"], "format": "date-time" }
+      }
+    }
+  }
+}

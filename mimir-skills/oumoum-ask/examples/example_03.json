@@ -1,0 +1,21 @@
+{
+  "_comment": "Emergency words are caught before any model, and nothing else is offered. Uses the made-up fixture set in ro-ai-bridge/mimir-oumoum/tests/fixtures/ (kb_version fixture-1).",
+  "input": {
+    "question": "เจ็บหน้าอก หายใจไม่ออก",
+    "lang": "th"
+  },
+  "expected_output": {
+    "tool_name": "oumoum_ask",
+    "status": "ok",
+    "data": {
+      "kind": "emergency",
+      "answer": "ถ้าตอนนี้มีอาการเจ็บหน้าอก หายใจไม่ออก หรือจะเป็นลม แจ้งเจ้าหน้าที่ตรงนี้หรือโทร 1669 ทันทีค่ะ",
+      "card_id": null,
+      "topic": null,
+      "next": [],
+      "kb_version": "fixture-1"
+    },
+    "sources": [],
+    "latency_ms": 1
+  }
+}

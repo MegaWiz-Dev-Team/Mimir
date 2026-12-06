@@ -1,0 +1,29 @@
+{
+  "_comment": "A package the rules did not give for these answers is never handed over (HTTP 400).",
+  "input": {
+    "score_low": 5,
+    "score_high": 5,
+    "items": {
+      "S": 1,
+      "T": 1,
+      "O": 0,
+      "P": 1,
+      "B": 0,
+      "A": 1,
+      "N": 0,
+      "G": 1
+    },
+    "package_id": "SLEEP CHECK BASIC",
+    "rule_id": "R3-high",
+    "kiosk_id": "neckcheck-kiosk-1",
+    "record_id": "ks_EXAMPLE01"
+  },
+  "expected_output": {
+    "tool_name": "oumoum_handoff",
+    "status": "error",
+    "data": {},
+    "sources": [],
+    "latency_ms": 0,
+    "error_message": "package SLEEP CHECK BASIC is not one R3-high recommends"
+  }
+}

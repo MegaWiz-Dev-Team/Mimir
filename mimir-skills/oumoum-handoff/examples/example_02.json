@@ -1,0 +1,33 @@
+{
+  "_comment": "No record_id: the person used the kiosk without storing data. Nothing is sent to Mega Care; the kiosk shows the plain booking link (status partial). The link is a placeholder.",
+  "input": {
+    "score_low": 5,
+    "score_high": 5,
+    "items": {
+      "S": 1,
+      "T": 1,
+      "O": 0,
+      "P": 1,
+      "B": 0,
+      "A": 1,
+      "N": 0,
+      "G": 1
+    },
+    "package_id": "SLEEP CHECK PLUS",
+    "rule_id": "R3-high",
+    "kiosk_id": "neckcheck-kiosk-1"
+  },
+  "sent_to_mega_care": null,
+  "expected_output": {
+    "tool_name": "oumoum_handoff",
+    "status": "partial",
+    "data": {
+      "ref": null,
+      "booking_url": "https://booking.example/",
+      "expires_at": null
+    },
+    "sources": [],
+    "latency_ms": 1,
+    "error_message": "score not handed over: no record_id (nothing stored)"
+  }
+}

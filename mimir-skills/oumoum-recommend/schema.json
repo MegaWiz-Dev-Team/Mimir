@@ -1,0 +1,73 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://mimir.asgard/skills/oumoum-recommend/schema.json",
+  "title": "ToolResult",
+  "description": "oumoum_recommend — POST /api/v1/oumoum/recommend. Headers: X-Tenant-Id: megacare, Authorization: Bearer <kiosk key>.",
+  "type": "object",
+  "required": ["tool_name", "status", "data", "sources", "latency_ms"],
+  "properties": {
+    "tool_name": { "const": "oumoum_recommend" },
+    "status": { "type": "string", "enum": ["ok", "partial", "error"] },
+    "data": {
+      "oneOf": [
+        { "$ref": "#/definitions/RecommendData" },
+        { "type": "object", "maxProperties": 0, "description": "status=error" }
+      ]
+    },
+    "sources": { "type": "array", "maxItems": 0 },
+    "latency_ms": { "type": "integer", "minimum": 0 },
+    "error_message": { "type": "string" }
+  },
+  "definitions": {
+    "Item": { "type": ["integer", "null"], "enum": [0, 1, null] },
+    "SkillInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["score_low", "score_high", "items"],
+      "properties": {
+        "score_low": { "type": "integer", "minimum": 0, "maximum": 8 },
+        "score_high": { "type": "integer", "minimum": 0, "maximum": 8 },
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["S", "T", "O", "P", "B", "A", "N", "G"],
+          "properties": {
+            "S": { "$ref": "#/definitions/Item" },
+            "T": { "$ref": "#/definitions/Item" },
+            "O": { "$ref": "#/definitions/Item" },
+            "P": { "$ref": "#/definitions/Item" },
+            "B": { "$ref": "#/definitions/Item" },
+            "A": { "$ref": "#/definitions/Item" },
+            "N": { "$ref": "#/definitions/Item" },
+            "G": { "$ref": "#/definitions/Item" }
+          }
+        }
+      }
+    },
+    "Offer": {
+      "type": "object",
+      "required": ["id", "label", "type", "price_thb", "price_max_thb", "price_note", "why"],
+      "properties": {
+        "id": { "type": "string", "description": "Mega Care package id (the id a booking uses)" },
+        "label": { "type": "string" },
+        "type": { "type": ["string", "null"], "description": "Type 3 | Type 2 | Telemed" },
+        "price_thb": { "type": ["integer", "null"] },
+        "price_max_thb": { "type": ["integer", "null"], "description": "Set for zone-priced packages" },
+        "price_note": { "type": ["string", "null"] },
+        "why": { "type": "string", "description": "Shown under the package; no price" }
+      }
+    },
+    "RecommendData": {
+      "type": "object",
+      "required": ["primary", "rule_id", "say", "packages", "packages_read_at", "stale"],
+      "properties": {
+        "primary": { "type": "string", "enum": ["packages", "knowledge"] },
+        "rule_id": { "type": "string", "enum": ["R1-low", "R2-witnessed-apnea", "R3-high", "R4-mid"] },
+        "say": { "type": "string", "description": "Spoken; ends with ค่ะ" },
+        "packages": { "type": "array", "maxItems": 2, "items": { "$ref": "#/definitions/Offer" } },
+        "packages_read_at": { "type": ["string", "null"], "format": "date-time" },
+        "stale": { "type": "boolean" }
+      }
+    }
+  }
+}

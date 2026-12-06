@@ -1,0 +1,16 @@
+{
+  "_comment": "The model answered by itself instead of naming a card: unusable, so no answer at all (HTTP 502). The kiosk sends the person to staff. Uses the made-up fixture set in ro-ai-bridge/mimir-oumoum/tests/fixtures/ (kb_version fixture-1).",
+  "input": {
+    "question": "ถ้าไม่รักษาจะเป็นอะไรไหม",
+    "lang": "th"
+  },
+  "model_reply": "หยุดหายใจขณะหลับรักษาได้ค่ะ",
+  "expected_output": {
+    "tool_name": "oumoum_ask",
+    "status": "error",
+    "data": {},
+    "sources": [],
+    "latency_ms": 1400,
+    "error_message": "model reply unusable"
+  }
+}
