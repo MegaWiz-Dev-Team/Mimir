@@ -1,0 +1,47 @@
+{
+  "kb_version": "fixture-1",
+  "sources": [
+    {
+      "id": "test-guideline",
+      "type": "guideline",
+      "title": "แนวทางทดสอบ (ข้อมูลสมมติ ไม่ใช่เนื้อหาจริง)",
+      "chunks": "chunks/test.json"
+    }
+  ],
+  "cards": [
+    {
+      "id": "osa-danger",
+      "topic": "หยุดหายใจขณะหลับอันตรายไหม",
+      "label": "อันตรายไหม",
+      "answer": "ถ้าไม่รักษา จะง่วงกลางวันและเสี่ยงความดันสูงขึ้น ข่าวดีคือรักษาได้ค่ะ",
+      "asks": ["หยุดหายใจตอนหลับอันตรายไหม", "อันตรายไหม"],
+      "evidence": [
+        {"source": "test-guideline", "chunk_id": "1", "quote": "ทำให้ง่วงนอนกลางวัน และเพิ่มความเสี่ยง"}
+      ],
+      "next": ["osa-treat"],
+      "starter": true
+    },
+    {
+      "id": "osa-treat",
+      "topic": "รักษาอย่างไร",
+      "label": "รักษาอย่างไร",
+      "answer": "การรักษาหลักคือใส่เครื่อง CPAP ทุกคืนตอนนอนค่ะ",
+      "asks": ["รักษาอย่างไร", "รักษายังไง"],
+      "evidence": [
+        {"source": "test-guideline", "chunk_id": "2", "quote": "การรักษาหลักคือเครื่องอัดอากาศแรงดันบวก (CPAP)"}
+      ],
+      "next": ["osa-danger", "cpap-what"],
+      "starter": true
+    },
+    {
+      "id": "cpap-what",
+      "topic": "CPAP คืออะไร",
+      "label": "CPAP คืออะไร",
+      "answer": "CPAP คือเครื่องเป่าลมผ่านหน้ากาก ช่วยไม่ให้ทางเดินหายใจตีบตอนหลับค่ะ",
+      "asks": ["CPAP คืออะไร"],
+      "evidence": [
+        {"source": "test-guideline", "chunk_id": "2", "quote": "เครื่องอัดอากาศแรงดันบวก (CPAP) ใช้ทุกคืน"}
+      ]
+    }
+  ]
+}

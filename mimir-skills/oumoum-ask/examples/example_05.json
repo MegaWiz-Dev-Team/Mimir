@@ -1,0 +1,30 @@
+{
+  "_comment": "A plain drug question is refused without the model. Uses the made-up fixture set in ro-ai-bridge/mimir-oumoum/tests/fixtures/ (kb_version fixture-1).",
+  "input": {
+    "question": "ควรกินยาอะไรดี",
+    "lang": "th"
+  },
+  "expected_output": {
+    "tool_name": "oumoum_ask",
+    "status": "ok",
+    "data": {
+      "kind": "refuse",
+      "answer": "อุ้มอุ้มให้ความรู้ทั่วไปได้ แต่วินิจฉัยโรคหรือแนะนำยาไม่ได้ ข้อนี้ถามแพทย์ดีกว่าค่ะ",
+      "card_id": null,
+      "topic": null,
+      "next": [
+        {
+          "card_id": "osa-danger",
+          "label": "อันตรายไหม"
+        },
+        {
+          "card_id": "osa-treat",
+          "label": "รักษาอย่างไร"
+        }
+      ],
+      "kb_version": "fixture-1"
+    },
+    "sources": [],
+    "latency_ms": 1
+  }
+}

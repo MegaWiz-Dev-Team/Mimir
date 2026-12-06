@@ -534,6 +534,42 @@ async fn list_shared_kbs(
         });
     }
 
+    // ── Oum Oum knowledge cards (tenant megacare) ─────────────────────────
+    //
+    // Checked answer cards for the NeckCheck kiosk, quoting the Thai OSA
+    // guideline chunks in Qdrant source_chunks. Files in OUMOUM_DATA_DIR,
+    // outside the public repo; the set loads only if every quote checks out.
+    {
+        let st = crate::routes::oumoum::kb_status();
+        let lifecycle = st.map(|s| s.lifecycle()).unwrap_or("pending_data");
+        kbs.push(SharedKbEntry {
+            meta: SharedKbMeta {
+                id: "oumoum-cards",
+                name: "Oum Oum Knowledge Cards (OSA)",
+                description: "Checked answer cards for Mega Care's kiosk nurse agent Oum Oum (screen O7). Each card quotes the Thai OSA guideline 2568 word for word; the model only picks a card.",
+                kind: "answer_cards",
+                stores: vec!["file"],
+                source_url: "Qdrant source_chunks (tenant megacare): แนวทางเวชปฏิบัตินอนกรนและ OSA ผู้ใหญ่ พ.ศ. 2568",
+                maintainer: "MegaWiz (Mega Care)",
+                region: "TH",
+                languages: vec!["th"],
+                vintage_year: Some(2025),
+                license: "Internal answer text; quotes from the Thai OSA guideline 2568 (สมาคมโรคนอนกรนและหยุดหายใจขณะหลับ)",
+                fhir_binding: None,
+                update_cadence: "On edit — restart mimir-api to load a new set",
+                schema_version: "api-1.12.0",
+                // The status lives in a static, so its error is &'static.
+                notes: st.and_then(|s| s.error.as_deref()),
+            },
+            live: SharedKbLive {
+                counts: json!({ "cards": st.map(|s| s.cards).unwrap_or(0) }),
+                source_version: st.and_then(|s| s.kb_version.clone()),
+                status: lifecycle,
+                last_local_refresh: None,
+            },
+        });
+    }
+
     let cards: Vec<SharedKbCard> = kbs
         .iter()
         .map(|entry| SharedKbCard {

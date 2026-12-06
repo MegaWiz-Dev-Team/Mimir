@@ -1,0 +1,42 @@
+{
+  "_comment": "No answer from the admin, even after one retry with the same submission_id: the record may exist (HTTP 504). The kiosk may retry once more with the same submission_id; it must not say nothing was kept.",
+  "input": {
+    "submission_id": "3f1c2b9e-8d47-4a1b-9c2e-5f6a7b8c9d0e",
+    "consent_version": "oumoum-consent-2026-12-06",
+    "consented_at": "2026-12-06T15:40:00+07:00",
+    "kiosk_id": "neckcheck-kiosk-1",
+    "answers": {
+      "S": "yes",
+      "T": "yes",
+      "O": "unsure",
+      "P": "no",
+      "A": "yes",
+      "G": "male"
+    },
+    "weight_kg": 82.5,
+    "height_cm": 170.0,
+    "score_low": 4,
+    "score_high": 5,
+    "items": {
+      "S": 1,
+      "T": 1,
+      "O": null,
+      "P": 0,
+      "B": 0,
+      "A": 1,
+      "N": 0,
+      "G": 1
+    }
+  },
+  "shape_ok": true,
+  "expected_output": {
+    "tool_name": "oumoum_screening",
+    "status": "error",
+    "data": {
+      "stored": null
+    },
+    "sources": [],
+    "latency_ms": 8320,
+    "error_message": "no answer from admin (timed out); the record may exist"
+  }
+}

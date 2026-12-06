@@ -2406,6 +2406,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimir-oumoum"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mimir-text-metrics"
 version = "0.1.0"
 
@@ -3658,6 +3666,7 @@ dependencies = [
  "http-body-util",
  "jsonwebtoken",
  "mimir-core-ai",
+ "mimir-oumoum",
  "once_cell",
  "opentelemetry",
  "opentelemetry-otlp",

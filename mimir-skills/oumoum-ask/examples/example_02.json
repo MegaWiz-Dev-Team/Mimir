@@ -1,0 +1,37 @@
+{
+  "_comment": "A tapped button answers its card without the model. Uses the made-up fixture set in ro-ai-bridge/mimir-oumoum/tests/fixtures/ (kb_version fixture-1).",
+  "input": {
+    "card_id": "osa-treat",
+    "lang": "th"
+  },
+  "expected_output": {
+    "tool_name": "oumoum_ask",
+    "status": "ok",
+    "data": {
+      "kind": "answer",
+      "answer": "การรักษาหลักคือใส่เครื่อง CPAP ทุกคืนตอนนอนค่ะ",
+      "card_id": "osa-treat",
+      "topic": "รักษาอย่างไร",
+      "next": [
+        {
+          "card_id": "osa-danger",
+          "label": "อันตรายไหม"
+        },
+        {
+          "card_id": "cpap-what",
+          "label": "CPAP คืออะไร"
+        }
+      ],
+      "kb_version": "fixture-1"
+    },
+    "sources": [
+      {
+        "id": "test-guideline",
+        "type": "guideline",
+        "title": "แนวทางทดสอบ (ข้อมูลสมมติ ไม่ใช่เนื้อหาจริง)",
+        "chunk_id": "2"
+      }
+    ],
+    "latency_ms": 2
+  }
+}

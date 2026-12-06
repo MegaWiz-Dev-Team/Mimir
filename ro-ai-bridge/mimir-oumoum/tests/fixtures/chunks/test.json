@@ -1,0 +1,8 @@
+{
+  "source_id": "test-guideline",
+  "note": "Made-up text for tests. The real snapshot is exported from Qdrant source_chunks into OUMOUM_DATA_DIR, outside this repo.",
+  "chunks": [
+    {"chunk_id": "1", "text": "ภาวะหยุดหายใจขณะหลับ\nจากการอุดกั้น ทำให้ง่วงนอนกลางวัน และเพิ่มความเสี่ยง โรคความดันโลหิตสูง"},
+    {"chunk_id": "2", "text": "การรักษาหลักคือเครื่องอัดอากาศแรงดันบวก (CPAP) ใช้ทุกคืนขณะนอนหลับ"}
+  ]
+}

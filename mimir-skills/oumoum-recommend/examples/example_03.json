@@ -1,0 +1,52 @@
+{
+  "_comment": "Prices are placeholders (1111, 222), not Mega Care's; real ones come from the admin portal. Midrange without BMI > 35: see a doctor first. The portal does not list Doctor Consultation as active, so it is left out and the status is partial.",
+  "input": {
+    "score_low": 3,
+    "score_high": 3,
+    "items": {
+      "S": 1,
+      "T": 1,
+      "O": 0,
+      "P": 0,
+      "B": 0,
+      "A": 0,
+      "N": 0,
+      "G": 1
+    }
+  },
+  "portal_packages": [
+    {
+      "id": "SLEEP CHECK PLUS",
+      "label": "SLEEP CHECK PLUS",
+      "type": "Type 3",
+      "price": 1111,
+      "price_max": null,
+      "price_note": null,
+      "active": true
+    }
+  ],
+  "expected_output": {
+    "tool_name": "oumoum_recommend",
+    "status": "partial",
+    "data": {
+      "primary": "packages",
+      "rule_id": "R4-mid",
+      "say": "จากคะแนนของคุณ อุ้มอุ้มแนะนำปรึกษาแพทย์ด้านการนอนก่อนค่ะ",
+      "packages": [
+        {
+          "id": "SLEEP CHECK PLUS",
+          "label": "SLEEP CHECK PLUS",
+          "type": "Type 3",
+          "price_thb": 1111,
+          "price_max_thb": null,
+          "price_note": null,
+          "why": "ถ้าอยากตรวจเลย ตรวจที่บ้าน 1 คืน แล้วคุยกับแพทย์เรื่องผลตรวจ"
+        }
+      ],
+      "packages_read_at": "2026-12-06T14:00:00+00:00",
+      "stale": false
+    },
+    "sources": [],
+    "latency_ms": 40
+  }
+}

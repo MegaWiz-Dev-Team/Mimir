@@ -1,0 +1,57 @@
+# Skill: oumoum_screening
+
+The NeckCheck kiosk's screening record in Mega Care: everyone who consents at the kiosk gets one,
+and can delete it at the kiosk or later by email with a 4-character code.
+
+## Goal
+Pass the kiosk's record to the Mega Care admin backend and back, unchanged, and tell the kiosk
+plainly whether it was stored, so the person is never told "nothing was kept" when it may have been.
+
+## Data Sources
+- Mega Care admin backend, per the admin API contract agreed on 6 Dec 2026 (routed through
+  Mimir by the product owner's decision): `POST /api/v1/oumoum/screenings`,
+  `DELETE /api/v1/oumoum/screenings/{record_id}`, header `X-Api-Key`
+  (`OUMOUM_PORTAL_URL`, `OUMOUM_PORTAL_KEY`).
+- Mimir stores nothing. The admin keeps the record 90 days, issues the code, and owns every
+  consistency rule (answers vs items, BMI, scores, consent time).
+- Code: `ro-ai-bridge/mimir-oumoum/src/screening.rs`, `ro-ai-bridge/src/routes/oumoum.rs`.
+
+## SOP Steps
+1. Check the kiosk key and `X-Tenant-Id: megacare` (as in oumoum-ask).
+2. Check the shape only: exactly the contract's fields at every level, allowed values,
+   `submission_id` a uuid v4. The body is re-serialised from typed fields, so an extra field
+   (a name, a phone) cannot pass.
+3. Send it with `X-Api-Key`, 4 s per attempt.
+4. Outcome unknown (timeout, connection error, 5xx other than 503) → one retry after 300 ms
+   with the same `submission_id` (the admin returns the same record).
+5. A refusal is final and never retried.
+6. Log record id, kiosk id, admin status and latency. **Never the answers, scores or the admin's reason.**
+
+`DELETE /api/v1/oumoum/screenings/{record_id}` follows the same retry rule; `deleted: false` means
+it was already gone and is not an error.
+
+## Input Schema
+See `schema.json` (`definitions.SkillInput`).
+
+## Output Schema
+- Stored: `status: "ok"`, `data: {record_id, code, delete_after}`. The kiosk shows `code` at the end.
+- Not stored: `status: "error"`, `data.stored`:
+
+| `data.stored` | Meaning | Kiosk says |
+|---|---|---|
+| `false` | Definitely nothing stored | "ไม่มีข้อมูลของคุณถูกเก็บไว้" |
+| `null` | Unknown: the record may exist | Retry once with the same submission_id; then "ส่งข้อมูลไม่สำเร็จ ถ้าระบบได้รับไว้แล้ว ข้อมูลจะถูกลบเองภายใน 90 วัน" |
+
+## Error Handling
+
+| Case | HTTP | `data` |
+|---|---|---|
+| Bad shape (Mimir) | 400 | `{stored: false}` |
+| Admin 422 (inconsistent record; reason in `error_message`) | 400 | `{stored: false}` |
+| Admin 409 (same submission_id, different body) | 409 | `{stored: false}` |
+| Admin 410 (that submission was deleted) | 410 | `{stored: false, deleted: true}` |
+| Admin 401/403/503, or Mimir has no URL/key | 503 | `{stored: false}` |
+| No answer after the retry | 504 | `{stored: null}` |
+
+## Examples
+`examples/` (placeholder values). Checked by `cargo test -p mimir-oumoum --test skill_examples`.
