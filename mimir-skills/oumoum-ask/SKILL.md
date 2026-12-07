@@ -57,8 +57,27 @@ See `schema.json`.
 | `card_id`, `topic` | The card answered (null unless `answer`). Show `topic` so the person sees what was answered |
 | `next` | Buttons: `[{card_id, label}]`. Starters after `not_in_kb`/`refuse`; empty after `emergency` |
 | `kb_version` | Version of the loaded card set |
+| `speech` | Only when a ready-made clip of exactly this `answer` exists: `{id, file, duration_s, voice}`. Play `file` (from `GET /speech/{file}`) instead of speaking the text. Absent = speak `answer` as before |
 
 `sources`: one entry per quoted chunk, `type: "guideline"` or `"manual"`, with `chunk_id`.
+
+### Speech clips (`GET /api/v1/oumoum/speech`, `GET /api/v1/oumoum/speech/{file}`)
+Every line Mimir sends is fixed, so each can be a video of the 3D Oum Oum saying it, made ahead of
+time. A clip's `id` is the first 16 hex characters of the sha256 of the exact line, so when a card's
+wording changes its old clip stops matching and no `speech` is sent: the kiosk never plays words a
+card no longer says.
+- `GET /speech` (same kiosk key) → `data: {voice, made_at, kb_version, idle: {file, duration_s} | null,
+  clips: [{id, file, duration_s}]}`. Fetch it and every file at start-up and keep them; clip names
+  are content hashes, so a cached file never goes stale. No clips configured = `clips: []`.
+- `GET /speech/{file}` → the video bytes (`video/mp4` or `video/webm`). Only files the index lists;
+  anything else is 404.
+- `idle` is a loop of Oum Oum standing and breathing; show it whenever no clip plays.
+- `voice` names the voice the clips were made with. `kanya-internal` is for internal demos only
+  (the macOS licence does not allow it in public or commercial use): do not show those clips to the
+  public.
+- The clip list comes from `oumoum_kb lines DIR`; the clips and `index.json` live outside this repo
+  in `OUMOUM_SPEECH_DIR`. Mimir checks each clip's id against its text at start-up and drops any that
+  do not match.
 
 ## Error Handling
 

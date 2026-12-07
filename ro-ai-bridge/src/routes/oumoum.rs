@@ -4,6 +4,8 @@
 //!   GET  /api/v1/oumoum/starters   screen O7: the first question buttons
 //!   POST /api/v1/oumoum/recommend  screen O6: packages by fixed rules
 //!   POST /api/v1/oumoum/handoff    screen O6 "สนใจตรวจ": score → Mega Care
+//!   GET  /api/v1/oumoum/speech     the ready-made clips of Oum Oum speaking
+//!   GET  /api/v1/oumoum/speech/{file}  one clip (only files in the index)
 //!
 //! Contract: mimir-skills/oumoum-*/ (agreed with the product owner and the kiosk,
 //! 6 Dec 2026). Logic lives in the `mimir-oumoum` crate; this file is the
@@ -21,8 +23,11 @@
 //!   OUMOUM_PORTAL_URL      Mega Care admin backend base URL.
 //!   OUMOUM_PORTAL_KEY      Mimir's key for it, sent as X-Api-Key. Unset = no call.
 //!   OUMOUM_BOOKING_URL     plain LIFF booking link, used when a handoff fails.
+//!   OUMOUM_SPEECH_DIR      index.json + clips of the 3D Oum Oum (outside the
+//!                          repo). Unset or broken = replies carry no `speech`
+//!                          and the kiosk speaks the text itself.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,6 +50,7 @@ use mimir_oumoum::{
     matcher::{self, Message},
     recommend::{self, Package, RecommendRequest},
     screening::{self, ScreeningReceipt, ScreeningRequest},
+    speech::{ClipIndex, SpeechRef},
     InputError, TENANT,
 };
 use serde::{Deserialize, Serialize};
@@ -59,6 +65,7 @@ pub const TOOL_RECOMMEND: &str = "oumoum_recommend";
 pub const TOOL_HANDOFF: &str = "oumoum_handoff";
 pub const TOOL_SCREENING: &str = "oumoum_screening";
 pub const TOOL_WARM: &str = "oumoum_warm";
+pub const TOOL_SPEECH: &str = "oumoum_speech";
 
 /// The kiosk gives up at 8 s; answer before it does.
 pub const MODEL_TIMEOUT: Duration = Duration::from_millis(7_500);
@@ -302,6 +309,8 @@ pub struct Oumoum {
     model_timeout: Duration,
     /// A warm-up read of the packages is running.
     warming: std::sync::atomic::AtomicBool,
+    /// Ready-made clips and the folder they are in.
+    speech: Option<(Arc<ClipIndex>, PathBuf)>,
 }
 
 struct CachedPackages {
@@ -333,7 +342,18 @@ impl Oumoum {
             packages: Mutex::new(None),
             model_timeout: MODEL_TIMEOUT,
             warming: std::sync::atomic::AtomicBool::new(false),
+            speech: None,
         }
+    }
+
+    pub fn with_speech(mut self, index: ClipIndex, dir: PathBuf) -> Self {
+        self.speech = Some((Arc::new(index), dir));
+        self
+    }
+
+    /// The clip of this exact line, if one was made.
+    fn speech_for(&self, text: &str) -> Option<SpeechRef> {
+        self.speech.as_ref().and_then(|(ix, _)| ix.for_text(text))
     }
 
     pub fn with_model_timeout(mut self, d: Duration) -> Self {
@@ -367,7 +387,23 @@ impl Oumoum {
             model: env("OUMOUM_MODEL").unwrap_or_else(|| matcher::MODEL.into()),
         };
         let portal = MegaCarePortal::new(http, env("OUMOUM_PORTAL_URL"), env("OUMOUM_PORTAL_KEY"));
-        Self::new(key_hashes, store, Arc::new(model), Arc::new(portal), env("OUMOUM_BOOKING_URL"))
+        let me = Self::new(key_hashes, store, Arc::new(model), Arc::new(portal), env("OUMOUM_BOOKING_URL"));
+        let Some(dir) = env("OUMOUM_SPEECH_DIR").map(PathBuf::from) else {
+            return me;
+        };
+        match load_speech(&dir) {
+            Ok((ix, dropped)) => {
+                for d in &dropped {
+                    warn!("oumoum: speech clip dropped: {d}");
+                }
+                info!(clips = ix.len(), dropped = dropped.len(), voice = ix.voice(), "oumoum: speech clips loaded");
+                me.with_speech(ix, dir)
+            }
+            Err(e) => {
+                warn!("oumoum: speech clips not loaded: {e}");
+                me
+            }
+        }
     }
 
     fn authorize(&self, tool: &'static str, headers: &HeaderMap) -> Result<(), Response> {
@@ -497,6 +533,12 @@ pub fn load_store(dir: &Path) -> Result<CardStore, String> {
     cards::load(kb, &chunks).map_err(|errs| errs.join("; "))
 }
 
+/// Read `index.json` in the clip folder and check it against the files there.
+pub fn load_speech(dir: &Path) -> Result<(ClipIndex, Vec<String>), String> {
+    let json = std::fs::read_to_string(dir.join("index.json")).map_err(|e| format!("index.json: {e}"))?;
+    ClipIndex::from_json(&json, |file| dir.join(file).is_file())
+}
+
 // ── routes ──────────────────────────────────────────────────────────────
 
 pub fn oumoum_routes() -> Router<DbPool> {
@@ -515,6 +557,8 @@ pub fn router<S: Clone + Send + Sync + 'static>(state: Arc<Oumoum>) -> Router<S>
         .route("/screenings", post(screening_handler))
         .route("/screenings/{record_id}", delete(delete_screening_handler))
         .route("/submissions/{submission_id}", delete(delete_submission_handler))
+        .route("/speech", get(speech_index_handler))
+        .route("/speech/{file}", get(speech_file_handler))
         .with_state(state)
 }
 
@@ -568,7 +612,10 @@ async fn ask_inner(s: &Oumoum, headers: &HeaderMap, body: &Bytes, t0: Instant) -
         latency_ms = latency,
         "oumoum ask"
     );
-    let data = serde_json::to_value(&answer.data).unwrap_or_default();
+    let mut data = serde_json::to_value(&answer.data).unwrap_or_default();
+    if let Some(sp) = s.speech_for(&answer.data.answer) {
+        data["speech"] = json!(sp);
+    }
     Ok(reply(StatusCode::OK, ToolResult::new(TOOL_ASK, Status::Ok, data, answer.sources).with_latency(latency)))
 }
 
@@ -581,6 +628,46 @@ async fn warm_handler(State(s): State<Arc<Oumoum>>, headers: HeaderMap) -> Respo
     }
     let state = s.warm().await;
     reply(StatusCode::OK, ToolResult::new(TOOL_WARM, Status::Ok, json!({ "state": state }), vec![]).with_latency(ms(t0)))
+}
+
+/// What the kiosk fetches ahead of time: the voice, the idle loop and every
+/// clip. No clips configured = an empty list, not an error.
+async fn speech_index_handler(State(s): State<Arc<Oumoum>>, headers: HeaderMap) -> Response {
+    let t0 = Instant::now();
+    if let Err(r) = s.authorize(TOOL_SPEECH, &headers) {
+        return r;
+    }
+    let data = match &s.speech {
+        Some((ix, _)) => ix.summary(),
+        None => json!({"voice": null, "made_at": null, "kb_version": null, "idle": null, "clips": []}),
+    };
+    reply(StatusCode::OK, ToolResult::new(TOOL_SPEECH, Status::Ok, data, vec![]).with_latency(ms(t0)))
+}
+
+/// One clip or the idle loop: only a file the index lists, so nothing else
+/// in (or outside) the folder can be read. Clip names are content hashes,
+/// so the kiosk may cache them.
+async fn speech_file_handler(State(s): State<Arc<Oumoum>>, headers: HeaderMap, UrlPath(file): UrlPath<String>) -> Response {
+    if let Err(r) = s.authorize(TOOL_SPEECH, &headers) {
+        return r;
+    }
+    let Some((_, dir)) = s.speech.as_ref().filter(|(ix, _)| ix.lists_file(&file)) else {
+        return reply(StatusCode::NOT_FOUND, ToolResult::error(TOOL_SPEECH, "no such clip"));
+    };
+    match tokio::fs::read(dir.join(&file)).await {
+        Ok(bytes) => {
+            let kind = if file.ends_with(".webm") { "video/webm" } else { "video/mp4" };
+            let resp_headers = [
+                (axum::http::header::CONTENT_TYPE, kind),
+                (axum::http::header::CACHE_CONTROL, "private, max-age=86400"),
+            ];
+            (StatusCode::OK, resp_headers, bytes).into_response()
+        }
+        Err(e) => {
+            warn!("oumoum speech: {file}: {e}");
+            reply(StatusCode::NOT_FOUND, ToolResult::error(TOOL_SPEECH, "no such clip"))
+        }
+    }
 }
 
 async fn starters_handler(State(s): State<Arc<Oumoum>>, headers: HeaderMap) -> Response {
@@ -626,6 +713,9 @@ async fn recommend_inner(s: &Oumoum, headers: &HeaderMap, body: &Bytes, t0: Inst
     let mut data = serde_json::to_value(&rec).unwrap_or_default();
     data["packages_read_at"] = json!(read_at.map(|t| t.to_rfc3339()));
     data["stale"] = json!(stale);
+    if let Some(sp) = s.speech_for(rec.say) {
+        data["speech"] = json!(sp);
+    }
     Ok(reply(StatusCode::OK, ToolResult::new(TOOL_RECOMMEND, status, data, vec![]).with_latency(latency)))
 }
 
@@ -1042,6 +1132,122 @@ mod tests {
         let hashes = parse_key_hashes(&format!(" {good} ;short;{}", "z".repeat(64)));
         assert_eq!(hashes, vec![[0xaa; 32]]);
         assert!(parse_key_hashes("").is_empty());
+    }
+
+    // ── speech clips ────────────────────────────────────────────────────
+
+    /// A clip folder with one clip per (text, file), an idle loop and one
+    /// file on disk that the index does not list.
+    fn speech_dir(clips: &[(&str, &str)]) -> tempdir::Dir {
+        let list: Vec<Value> = clips
+            .iter()
+            .map(|(text, file)| json!({"id": mimir_oumoum::speech::speech_id(text), "text": text, "file": file, "duration_s": 4.25}))
+            .collect();
+        let index = json!({"voice": "test-voice", "idle": {"file": "idle.mp4", "duration_s": 6.0}, "clips": list}).to_string();
+        let mut files: Vec<(&str, &str)> = vec![("index.json", index.as_str()), ("idle.mp4", "IDLE"), ("not-listed.mp4", "NO")];
+        for (_, f) in clips {
+            files.push((f, "CLIP"));
+        }
+        tempdir::Dir::new(&files)
+    }
+
+    fn low_rule() -> &'static recommend::Rule {
+        recommend::RULES.iter().find(|r| r.picks.is_empty()).expect("a rule with no packages")
+    }
+
+    /// The fixture card osa-danger and the no-package rule have clips.
+    fn speech_rig() -> (Rig, tempdir::Dir) {
+        let r = rig();
+        let danger = load_store(&r._dir.0).unwrap().get("osa-danger").unwrap().answer.clone();
+        let clips = speech_dir(&[(danger.as_str(), "c1.mp4"), (low_rule().say, "r1.mp4")]);
+        let (ix, dropped) = load_speech(&clips.0).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let state = Arc::new(
+            Oumoum::new(vec![key_hash()], load_store(&r._dir.0), r.model.clone(), r.portal.clone(), None)
+                .with_speech(ix, clips.0.clone()),
+        );
+        (Rig { app: router(state.clone()), state, model: r.model, portal: r.portal, _dir: r._dir }, clips)
+    }
+
+    async fn get_raw(app: &Router, path: &str, headers: &[(&str, &str)]) -> (StatusCode, HeaderMap, Bytes) {
+        let mut b = Request::builder().method("GET").uri(path);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let res = app.clone().oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+        let (parts, body) = res.into_parts();
+        (parts.status, parts.headers, body.collect().await.unwrap().to_bytes())
+    }
+
+    #[tokio::test]
+    async fn a_reply_carries_the_clip_of_its_exact_line() {
+        let (r, _clips) = speech_rig();
+        let (code, v) = post(&r, "/ask", json!({"card_id": "osa-danger", "lang": "th"})).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        let answer = v["data"]["answer"].as_str().unwrap();
+        assert_eq!(v["data"]["speech"]["id"], mimir_oumoum::speech::speech_id(answer));
+        assert_eq!(v["data"]["speech"]["file"], "c1.mp4");
+        assert_eq!(v["data"]["speech"]["duration_s"], 4.25);
+        assert_eq!(v["data"]["speech"]["voice"], "test-voice");
+
+        let (_, v) = post(&r, "/ask", json!({"card_id": "cpap-what", "lang": "th"})).await;
+        assert_eq!(v["data"]["kind"], "answer");
+        assert!(v["data"].get("speech").is_none(), "no clip made = the kiosk speaks the text: {v}");
+
+        let (code, v) =
+            post(&r, "/recommend", json!({"score_low": 1, "score_high": 1, "items": items("S1 T0 O0 P0 B0 A0 N0 G0")})).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["say"], low_rule().say);
+        assert_eq!(v["data"]["speech"]["file"], "r1.mp4");
+    }
+
+    #[tokio::test]
+    async fn without_a_clip_folder_replies_have_no_speech_and_the_index_is_empty() {
+        let r = rig();
+        let (_, v) = post(&r, "/ask", json!({"card_id": "osa-danger", "lang": "th"})).await;
+        assert_eq!(v["data"]["kind"], "answer");
+        assert!(v["data"].get("speech").is_none());
+        let (code, v) = call(&r.app, "GET", "/speech", None, AUTH).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["data"]["clips"], json!([]));
+        assert_eq!(v["data"]["idle"], Value::Null);
+        let (code, _, _) = get_raw(&r.app, "/speech/c1.mp4", AUTH).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_kiosk_fetches_only_the_files_the_index_lists() {
+        let (r, _clips) = speech_rig();
+        let (code, v) = call(&r.app, "GET", "/speech", None, AUTH).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["tool_name"], TOOL_SPEECH);
+        assert_eq!(v["data"]["voice"], "test-voice");
+        assert_eq!(v["data"]["idle"]["file"], "idle.mp4");
+        assert_eq!(v["data"]["clips"].as_array().unwrap().len(), 2);
+
+        let (code, h, body) = get_raw(&r.app, "/speech/c1.mp4", AUTH).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(h["content-type"], "video/mp4");
+        assert_eq!(&body[..], b"CLIP");
+        let (code, _, body) = get_raw(&r.app, "/speech/idle.mp4", AUTH).await;
+        assert_eq!((code, &body[..]), (StatusCode::OK, &b"IDLE"[..]));
+
+        for path in ["/speech/not-listed.mp4", "/speech/index.json", "/speech/..%2Findex.json", "/speech/%2E%2E%2Fkb.json"] {
+            let (code, _, _) = get_raw(&r.app, path, AUTH).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "{path}");
+        }
+        let (code, _, _) = get_raw(&r.app, "/speech/c1.mp4", &[("x-tenant-id", "megacare"), ("authorization", "Bearer nope")]).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        let (code, _) = call(&r.app, "GET", "/speech", None, &[("x-tenant-id", "megacare")]).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn a_missing_or_broken_clip_folder_is_an_error_not_a_crash() {
+        let empty = tempdir::Dir::new(&[("x.txt", "")]);
+        assert!(load_speech(&empty.0).unwrap_err().contains("index.json"));
+        let broken = tempdir::Dir::new(&[("index.json", "{")]);
+        assert!(load_speech(&broken.0).is_err());
     }
 
     // ── ask ─────────────────────────────────────────────────────────────

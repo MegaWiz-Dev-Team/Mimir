@@ -1,6 +1,6 @@
 //! Oum Oum (อุ้มอุ้ม) — Mega Care's nurse agent for the NeckCheck kiosk.
 //!
-//! The kiosk screens with STOP-BANG on its own; Mimir owns two things the
+//! The kiosk screens with STOP-BANG on its own; Mimir owns what the
 //! kiosk calls over HTTP (see `mimir-skills/oumoum-*`):
 //!
 //! - **recommend** (screen O6): which sleep-test packages to show, chosen by
@@ -10,6 +10,9 @@
 //!   ([`matcher`]); every word the kiosk speaks was written and checked
 //!   before. Emergencies and requests for a diagnosis or a drug are caught by
 //!   fixed rules first ([`safety`]).
+//! - **speech**: since every spoken line is fixed, each can be a ready-made
+//!   clip of the 3D Oum Oum saying it, found by a hash of its text
+//!   ([`speech`]).
 //!
 //! This crate is pure logic: no network, no database, no clock. The HTTP
 //! routes, the Heimdall call and the package fetch live in ro-ai-bridge.
@@ -23,6 +26,7 @@ pub mod recommend;
 pub mod safety;
 pub mod screening;
 pub mod snapshot;
+pub mod speech;
 
 /// Display name; the kiosk shows it.
 pub const AGENT_NAME: &str = "Oum Oum";
