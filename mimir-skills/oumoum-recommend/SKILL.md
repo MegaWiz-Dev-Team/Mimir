@@ -51,7 +51,8 @@ See `schema.json`.
 `data`: `primary` (`packages` · `knowledge`), `rule_id`, `say` (spoken, ends with ค่ะ),
 `packages` (≤ 2: `id, label, type, price_thb, price_max_thb, price_note, why`),
 `packages_read_at` (when the portal list was read; null if not needed or unavailable),
-`stale` (true = an older copy was used because the portal did not answer).
+`stale` (true = an older copy was used because the portal did not answer),
+`speech` (only when a clip of exactly `say` exists; see oumoum-ask "Speech clips").
 
 ## Error Handling
 

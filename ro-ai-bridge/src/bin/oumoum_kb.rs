@@ -15,6 +15,10 @@
 //!       /api/v1/oumoum/ask and compare with the expected pick (a card id,
 //!       NONE, REFUSE or EMERGENCY). Deterministic: no model grades a model.
 //!       CASES: [{"q": "...", "want": "osa-danger"}, {"q": "...", "want": ["a", "b"]}, ...]
+//!   oumoum_kb lines DIR
+//!       Print, as JSON, every line Mimir can send the kiosk to speak with
+//!       its speech id: the input of the clip render pipeline. A clip made
+//!       from this list matches /api/v1/oumoum replies exactly.
 //!
 //! The data dir lives outside the public repo. Nothing here reads or writes
 //! patient data: the chunks are guideline text.
@@ -29,7 +33,7 @@ use serde_json::{json, Value};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  oumoum_kb export --qdrant URL --qdrant-source-id ID --source NAME --out FILE [--tenant T] [--collection C]\n  oumoum_kb check DIR\n  oumoum_kb pack DIR OUT\n  oumoum_kb eval DIR CASES --llm URL [--model NAME]"
+        "usage:\n  oumoum_kb export --qdrant URL --qdrant-source-id ID --source NAME --out FILE [--tenant T] [--collection C]\n  oumoum_kb check DIR\n  oumoum_kb pack DIR OUT\n  oumoum_kb eval DIR CASES --llm URL [--model NAME]\n  oumoum_kb lines DIR"
     );
     ExitCode::from(2)
 }
@@ -46,6 +50,7 @@ async fn main() -> ExitCode {
         Some("check") if args.len() == 2 => check(Path::new(&args[1])),
         Some("pack") if args.len() == 3 => pack(Path::new(&args[1]), Path::new(&args[2])),
         Some("eval") if args.len() >= 5 => eval(&args).await,
+        Some("lines") if args.len() == 2 => lines(Path::new(&args[1])),
         _ => return usage(),
     };
     match result {
@@ -130,6 +135,14 @@ fn check(dir: &Path) -> Result<(), String> {
         store.cards().len(),
         store.starters().len()
     );
+    Ok(())
+}
+
+fn lines(dir: &Path) -> Result<(), String> {
+    let store = load_store(dir)?;
+    let lines = mimir_oumoum::speech::spoken_lines(&store);
+    let out = json!({"kb_version": store.kb_version(), "lines": lines});
+    println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
     Ok(())
 }
 
