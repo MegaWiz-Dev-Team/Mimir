@@ -40,7 +40,20 @@ See `schema.json` (`definitions.SkillInput`).
 | `data.stored` | Meaning | Kiosk says |
 |---|---|---|
 | `false` | Definitely nothing stored | "ไม่มีข้อมูลของคุณถูกเก็บไว้" |
-| `null` | Unknown: the record may exist | Retry once with the same submission_id; then "ส่งข้อมูลไม่สำเร็จ ถ้าระบบได้รับไว้แล้ว ข้อมูลจะถูกลบเองภายใน 90 วัน" |
+| `null` | Unknown: the record may exist | Send the exact same body again (same `submission_id`) every 10–15 s until a definite answer; the admin keeps one record per submission. See the rule below. |
+
+A record whose code the person never saw must not stay (Mega Care admin spec v1.3, decided by
+the product owner):
+- Show the code only from an `ok` reply.
+- If the receipt arrives after the person has left or the result screen is gone, `DELETE` that
+  `record_id` at once. Keep retrying in the background until a definite answer: a receipt means
+  delete; 409 or 410, or a 400 that says the admin refused, means no live record to delete.
+- Keep the body only until then.
+
+The admin runs on Cloud Run with no warm instance; a cold start took ~24 s on dev (7 Dec 2026),
+longer than one call here. So the kiosk calls `POST /api/v1/oumoum/warm` when a person consents
+(see oumoum-recommend): by the time the 8 questions are answered the admin is awake. The retry
+above covers what the warm-up misses (a slow network, a kiosk that skipped it).
 
 ## Error Handling
 

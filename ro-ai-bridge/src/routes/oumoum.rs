@@ -58,6 +58,7 @@ pub const TOOL_STARTERS: &str = "oumoum_starters";
 pub const TOOL_RECOMMEND: &str = "oumoum_recommend";
 pub const TOOL_HANDOFF: &str = "oumoum_handoff";
 pub const TOOL_SCREENING: &str = "oumoum_screening";
+pub const TOOL_WARM: &str = "oumoum_warm";
 
 /// The kiosk gives up at 8 s; answer before it does.
 pub const MODEL_TIMEOUT: Duration = Duration::from_millis(7_500);
@@ -67,6 +68,9 @@ pub const PORTAL_TIMEOUT: Duration = Duration::from_millis(2_500);
 pub const RECORD_TIMEOUT: Duration = Duration::from_millis(4_000);
 pub const RECORD_RETRY_AFTER: Duration = Duration::from_millis(300);
 pub const PACKAGES_TTL: Duration = Duration::from_secs(300);
+/// The admin runs on Cloud Run with no warm instance; a cold start took
+/// ~24 s (dev, 7 Dec 2026). The warm-up waits that out in the background.
+pub const WARM_TIMEOUT: Duration = Duration::from_secs(45);
 
 // ── outside calls, behind traits so tests use fakes ─────────────────────
 
@@ -283,6 +287,8 @@ pub struct Oumoum {
     booking_url: Option<String>,
     packages: Mutex<Option<CachedPackages>>,
     model_timeout: Duration,
+    /// A warm-up read of the packages is running.
+    warming: std::sync::atomic::AtomicBool,
 }
 
 struct CachedPackages {
@@ -313,6 +319,7 @@ impl Oumoum {
             booking_url,
             packages: Mutex::new(None),
             model_timeout: MODEL_TIMEOUT,
+            warming: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -376,6 +383,35 @@ impl Oumoum {
         self.store.clone().map_err(|_| {
             reply(StatusCode::SERVICE_UNAVAILABLE, ToolResult::error(tool, "knowledge cards are not loaded"))
         })
+    }
+
+    /// Start reading the packages in the background, with a timeout long
+    /// enough for the admin to cold-start, so the screening and prices a
+    /// few minutes later find it awake. Never waits on the admin.
+    async fn warm(self: &Arc<Self>) -> &'static str {
+        use std::sync::atomic::Ordering;
+        let fresh = self.packages.lock().await.as_ref().is_some_and(|c| c.fetched.elapsed() < PACKAGES_TTL);
+        if fresh {
+            return "fresh";
+        }
+        if self.warming.swap(true, Ordering::SeqCst) {
+            return "in_progress";
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            // The cache lock is not held while the admin starts up.
+            match tokio::time::timeout(WARM_TIMEOUT, me.portal.packages()).await {
+                Ok(Ok(list)) => {
+                    *me.packages.lock().await = Some(CachedPackages { list, read_at: Utc::now(), fetched: Instant::now() });
+                    info!(latency_ms = ms(t0), "oumoum warm-up: admin answered, packages cached");
+                }
+                Ok(Err(e)) => warn!(latency_ms = ms(t0), "oumoum warm-up failed: {e}"),
+                Err(_) => warn!(latency_ms = ms(t0), "oumoum warm-up timed out"),
+            }
+            me.warming.store(false, Ordering::SeqCst);
+        });
+        "started"
     }
 
     async fn packages(&self) -> Packages {
@@ -460,6 +496,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(state: Arc<Oumoum>) -> Router<S>
     Router::new()
         .route("/ask", post(ask_handler))
         .route("/starters", get(starters_handler))
+        .route("/warm", post(warm_handler))
         .route("/recommend", post(recommend_handler))
         .route("/handoff", post(handoff_handler))
         .route("/screenings", post(screening_handler))
@@ -519,6 +556,17 @@ async fn ask_inner(s: &Oumoum, headers: &HeaderMap, body: &Bytes, t0: Instant) -
     );
     let data = serde_json::to_value(&answer.data).unwrap_or_default();
     Ok(reply(StatusCode::OK, ToolResult::new(TOOL_ASK, Status::Ok, data, answer.sources).with_latency(latency)))
+}
+
+/// The kiosk calls this when a person starts (at consent): the admin wakes
+/// up while they answer the 8 questions.
+async fn warm_handler(State(s): State<Arc<Oumoum>>, headers: HeaderMap) -> Response {
+    let t0 = Instant::now();
+    if let Err(r) = s.authorize(TOOL_WARM, &headers) {
+        return r;
+    }
+    let state = s.warm().await;
+    reply(StatusCode::OK, ToolResult::new(TOOL_WARM, Status::Ok, json!({ "state": state }), vec![]).with_latency(ms(t0)))
 }
 
 async fn starters_handler(State(s): State<Arc<Oumoum>>, headers: HeaderMap) -> Response {
@@ -764,6 +812,7 @@ mod tests {
     struct FakePortal {
         packages: StdMutex<Result<Vec<Package>, String>>,
         package_calls: AtomicUsize,
+        packages_delay: StdMutex<Duration>,
         creates: StdMutex<Vec<PortalResult<ScreeningReceipt>>>,
         created: StdMutex<Vec<ScreeningRequest>>,
         deletes: StdMutex<Vec<PortalResult<bool>>>,
@@ -780,6 +829,7 @@ mod tests {
                     pkg(recommend::PKG_DOCTOR, 50),
                 ])),
                 package_calls: AtomicUsize::new(0),
+                packages_delay: StdMutex::new(Duration::ZERO),
                 creates: StdMutex::new(vec![Ok(receipt())]),
                 created: StdMutex::new(vec![]),
                 deletes: StdMutex::new(vec![Ok(true)]),
@@ -794,6 +844,8 @@ mod tests {
     impl Portal for FakePortal {
         async fn packages(&self) -> anyhow::Result<Vec<Package>> {
             self.package_calls.fetch_add(1, Ordering::SeqCst);
+            let delay = *self.packages_delay.lock().unwrap();
+            tokio::time::sleep(delay).await;
             self.packages.lock().unwrap().clone().map_err(|e| anyhow::anyhow!(e))
         }
         async fn create_screening(&self, req: &ScreeningRequest) -> PortalResult<ScreeningReceipt> {
@@ -844,6 +896,7 @@ mod tests {
 
     struct Rig {
         app: Router,
+        state: Arc<Oumoum>,
         model: Arc<FakeModel>,
         portal: Arc<FakePortal>,
         _dir: tempdir::Dir,
@@ -865,7 +918,7 @@ mod tests {
             portal.clone(),
             booking_url.map(str::to_string),
         ));
-        Rig { app: router(state), model, portal, _dir: dir }
+        Rig { app: router(state.clone()), state, model, portal, _dir: dir }
     }
 
     fn rig() -> Rig {
@@ -1408,6 +1461,86 @@ mod tests {
         for base in ["http://host.docker.internal:8080/v1", "http://host.docker.internal:8080/v1/", "http://host.docker.internal:8080"] {
             assert_eq!(chat_url(base), "http://host.docker.internal:8080/v1/chat/completions", "{base}");
         }
+    }
+
+    // ── warm-up ─────────────────────────────────────────────────────────
+
+    /// Wait (up to 2 s) until the portal saw `n` package reads.
+    async fn until_package_calls(r: &Rig, n: usize) {
+        for _ in 0..200 {
+            if r.portal.package_calls.load(Ordering::SeqCst) >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("portal saw {} package reads, wanted {n}", r.portal.package_calls.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn warm_answers_at_once_and_reads_the_packages_in_the_background() {
+        let r = rig();
+        *r.portal.packages_delay.lock().unwrap() = Duration::from_millis(300);
+        let t0 = Instant::now();
+        let (code, v) = call(&r.app, "POST", "/warm", None, AUTH).await;
+        assert!(t0.elapsed() < Duration::from_millis(200), "the kiosk never waits on the admin");
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["tool_name"], TOOL_WARM);
+        assert_eq!(v["data"]["state"], "started");
+        until_package_calls(&r, 1).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        // The later /recommend is served from what the warm-up read.
+        let body = json!({"score_low": 5, "score_high": 5, "items": items("S1 T1 O0 P1 B0 A1 N0 G1")});
+        let (_, v) = post(&r, "/recommend", body).await;
+        assert_eq!(v["status"], "ok", "{v}");
+        assert_eq!(r.portal.package_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn warm_does_nothing_while_the_packages_are_fresh() {
+        let r = rig();
+        let body = json!({"score_low": 5, "score_high": 5, "items": items("S1 T1 O0 P1 B0 A1 N0 G1")});
+        post(&r, "/recommend", body).await;
+        let (code, v) = call(&r.app, "POST", "/warm", None, AUTH).await;
+        assert_eq!((code, v["data"]["state"].as_str()), (StatusCode::OK, Some("fresh")));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(r.portal.package_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn warm_runs_one_read_at_a_time() {
+        let r = rig();
+        *r.portal.packages_delay.lock().unwrap() = Duration::from_millis(300);
+        let (_, first) = call(&r.app, "POST", "/warm", None, AUTH).await;
+        let (_, second) = call(&r.app, "POST", "/warm", None, AUTH).await;
+        assert_eq!(first["data"]["state"], "started");
+        assert_eq!(second["data"]["state"], "in_progress");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(r.portal.package_calls.load(Ordering::SeqCst), 1);
+        // Once it has finished, the next warm-up after the packages go stale may start again.
+        assert!(!r.state.warming.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_failed_warm_up_leaves_no_cache_and_can_run_again() {
+        let r = rig();
+        *r.portal.packages.lock().unwrap() = Err("admin down".into());
+        let (_, v) = call(&r.app, "POST", "/warm", None, AUTH).await;
+        assert_eq!(v["data"]["state"], "started");
+        until_package_calls(&r, 1).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (_, v) = call(&r.app, "POST", "/warm", None, AUTH).await;
+        assert_eq!(v["data"]["state"], "started");
+        until_package_calls(&r, 2).await;
+    }
+
+    #[tokio::test]
+    async fn warm_needs_the_kiosk_key_and_waits_out_a_cold_start() {
+        let r = rig();
+        let (code, _) = call(&r.app, "POST", "/warm", None, &[("x-tenant-id", "megacare")]).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        assert_eq!(r.portal.package_calls.load(Ordering::SeqCst), 0);
+        // Cloud Run cold starts of the admin took ~24 s (dev, 7 Dec 2026).
+        assert!(WARM_TIMEOUT >= Duration::from_secs(40) && WARM_TIMEOUT > PORTAL_TIMEOUT);
     }
 
     // ── against a live admin backend (run by hand) ──────────────────────
