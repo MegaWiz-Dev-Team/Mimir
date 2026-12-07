@@ -43,7 +43,8 @@ pub struct ScreeningReceipt {
     pub delete_after: String,
 }
 
-fn is_uuid_v4(s: &str) -> bool {
+/// A uuid v4 in its 36-character form.
+pub fn is_uuid_v4(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
         && b.iter().enumerate().all(|(i, c)| match i {
