@@ -1250,6 +1250,20 @@ mod tests {
         assert!(load_speech(&broken.0).is_err());
     }
 
+    /// Check a real clip folder before it is deployed, with the same code
+    /// mimir-api runs at start-up:
+    ///   OUMOUM_E2E_SPEECH_DIR=/path cargo test -p ro-ai-bridge --lib real_clip_folder -- --ignored
+    #[test]
+    #[ignore]
+    fn real_clip_folder_loads_with_nothing_dropped() {
+        let dir = std::env::var("OUMOUM_E2E_SPEECH_DIR").expect("set OUMOUM_E2E_SPEECH_DIR");
+        let (ix, dropped) = load_speech(Path::new(&dir)).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert!(!ix.is_empty());
+        assert!(!ix.summary()["idle"].is_null(), "no idle loop");
+        println!("PASS {} clips, voice {}", ix.len(), ix.voice());
+    }
+
     // ── ask ─────────────────────────────────────────────────────────────
 
     #[tokio::test]
