@@ -13,6 +13,11 @@ Below 3 the main button is knowledge, not a package.
 - Names, prices and which packages are on sale: the Mega Care admin backend at request time,
   `GET {OUMOUM_PORTAL_URL}/api/v1/oumoum/packages` with `X-Api-Key: OUMOUM_PORTAL_KEY`
   (the admin API contract), cached 5 minutes. A price change there needs no change here.
+- Warm-up: `POST /api/v1/oumoum/warm` (kiosk key, no body) answers at once with
+  `data.state`: `started` (a background read of the packages began, waiting up to 45 s for an
+  admin cold start), `in_progress` (one is already running) or `fresh` (packages read in the
+  last 5 minutes, so the admin is awake). The kiosk calls it at consent; the read fills the
+  cache this skill uses, and wakes the admin for oumoum-screening.
 - Risk bands: Chung F, Abdullah HR, Liao P. Chest 2016;149:631-638 (PMID 26378880),
   quoted from its abstract in `recommend.rs`.
 
