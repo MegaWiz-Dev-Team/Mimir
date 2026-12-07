@@ -30,6 +30,13 @@ plainly whether it was stored, so the person is never told "nothing was kept" wh
 `DELETE /api/v1/oumoum/screenings/{record_id}` follows the same retry rule; `deleted: false` means
 it was already gone and is not an error.
 
+`DELETE /api/v1/oumoum/submissions/{submission_id}` (admin spec v1.4 item 2a) deletes by the
+kiosk's own uuid, for a screening whose receipt the kiosk never got: after a kiosk restart, or a
+person who left before the code was shown. The kiosk keeps only pending submission ids on disk
+(no health data). Safe whether or not the POST arrived: with no submission yet the admin leaves a
+48 h tombstone, so a late POST gets 410 and stores nothing. Not a uuid v4 → 400, nothing sent.
+Same retry rule; `deleted: true` = a live record went, `false` = nothing live was there.
+
 ## Input Schema
 See `schema.json` (`definitions.SkillInput`).
 

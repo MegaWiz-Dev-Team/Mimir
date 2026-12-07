@@ -119,6 +119,10 @@ pub trait Portal: Send + Sync {
     async fn create_screening(&self, req: &ScreeningRequest) -> PortalResult<ScreeningReceipt>;
     /// Delete a record; `false` = it was already gone.
     async fn delete_screening(&self, record_id: &str) -> PortalResult<bool>;
+    /// Delete by submission id, for a kiosk that lost the record id (spec
+    /// v1.4 item 2a). With no submission yet the admin leaves a tombstone,
+    /// so a POST arriving later gets 410. `true` = a live record went.
+    async fn delete_submission(&self, submission_id: &str) -> PortalResult<bool>;
     /// A 24 h ref on the record and the LIFF link the QR code opens.
     async fn handoff(&self, record_id: &str, body: &HandoffBody) -> PortalResult<HandoffAck>;
 }
@@ -217,6 +221,15 @@ impl Portal for MegaCarePortal {
             deleted: bool,
         }
         let r = self.request(reqwest::Method::DELETE, &format!("/api/v1/oumoum/screenings/{record_id}"))?;
+        self.send::<Deleted>(r).await.map(|d| d.deleted)
+    }
+
+    async fn delete_submission(&self, submission_id: &str) -> PortalResult<bool> {
+        #[derive(Deserialize)]
+        struct Deleted {
+            deleted: bool,
+        }
+        let r = self.request(reqwest::Method::DELETE, &format!("/api/v1/oumoum/submissions/{submission_id}"))?;
         self.send::<Deleted>(r).await.map(|d| d.deleted)
     }
 
@@ -501,6 +514,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(state: Arc<Oumoum>) -> Router<S>
         .route("/handoff", post(handoff_handler))
         .route("/screenings", post(screening_handler))
         .route("/screenings/{record_id}", delete(delete_screening_handler))
+        .route("/submissions/{submission_id}", delete(delete_submission_handler))
         .with_state(state)
 }
 
@@ -759,6 +773,39 @@ async fn delete_screening_handler(
     }
 }
 
+/// `DELETE /submissions/{submission_id}`: the kiosk deletes a screening it
+/// never got a receipt for (after a restart, or a person who left before
+/// the code was shown). Safe to call whether or not the POST arrived.
+async fn delete_submission_handler(
+    State(s): State<Arc<Oumoum>>,
+    UrlPath(submission_id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let t0 = Instant::now();
+    if let Err(r) = s.authorize(TOOL_SCREENING, &headers) {
+        return r;
+    }
+    if !screening::is_uuid_v4(&submission_id) {
+        return bad_input(TOOL_SCREENING, "submission_id must be a uuid v4");
+    }
+    let outcome = with_one_retry(RECORD_TIMEOUT, || s.portal.delete_submission(&submission_id)).await;
+    let latency = ms(t0);
+    match outcome {
+        Ok(deleted) => {
+            info!(submission_id = %submission_id, deleted, latency_ms = latency, "oumoum submission delete");
+            reply(StatusCode::OK, ToolResult::new(TOOL_SCREENING, Status::Ok, json!({ "deleted": deleted }), vec![]).with_latency(latency))
+        }
+        Err(e) => {
+            warn!(submission_id = %submission_id, latency_ms = latency, "oumoum submission delete failed: {e}");
+            let code = match e {
+                PortalError::Refused { .. } => StatusCode::SERVICE_UNAVAILABLE,
+                PortalError::Unknown(_) => StatusCode::GATEWAY_TIMEOUT,
+            };
+            reply(code, ToolResult::error(TOOL_SCREENING, format!("not deleted: {e}")).with_latency(latency))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,6 +864,8 @@ mod tests {
         created: StdMutex<Vec<ScreeningRequest>>,
         deletes: StdMutex<Vec<PortalResult<bool>>>,
         deleted: StdMutex<Vec<String>>,
+        submission_deletes: StdMutex<Vec<PortalResult<bool>>>,
+        submissions_deleted: StdMutex<Vec<String>>,
         handoff: StdMutex<PortalResult<HandoffAck>>,
         handed: StdMutex<Vec<(String, HandoffBody)>>,
     }
@@ -834,6 +883,8 @@ mod tests {
                 created: StdMutex::new(vec![]),
                 deletes: StdMutex::new(vec![Ok(true)]),
                 deleted: StdMutex::new(vec![]),
+                submission_deletes: StdMutex::new(vec![Ok(true)]),
+                submissions_deleted: StdMutex::new(vec![]),
                 handoff: StdMutex::new(unknown()),
                 handed: StdMutex::new(vec![]),
             }
@@ -855,6 +906,10 @@ mod tests {
         async fn delete_screening(&self, record_id: &str) -> PortalResult<bool> {
             self.deleted.lock().unwrap().push(record_id.to_string());
             next(&self.deletes)
+        }
+        async fn delete_submission(&self, submission_id: &str) -> PortalResult<bool> {
+            self.submissions_deleted.lock().unwrap().push(submission_id.to_string());
+            next(&self.submission_deletes)
         }
         async fn handoff(&self, record_id: &str, body: &HandoffBody) -> PortalResult<HandoffAck> {
             self.handed.lock().unwrap().push((record_id.to_string(), body.clone()));
@@ -1390,6 +1445,12 @@ mod tests {
         async fn remove(UrlPath(id): UrlPath<String>) -> Json<Value> {
             Json(json!({"deleted": id == "ks_1"}))
         }
+        async fn remove_submission(headers: HeaderMap, UrlPath(id): UrlPath<String>) -> Response {
+            if headers.get("x-api-key").and_then(|h| h.to_str().ok()) != Some("k1") {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            Json(json!({"deleted": id == SUBMISSION})).into_response()
+        }
         async fn hand(UrlPath(id): UrlPath<String>, Json(v): Json<Value>) -> Json<Value> {
             Json(json!({"ref": format!("ref-{id}"), "booking_url": format!("https://booking.example/?package={}", v["package_id"].as_str().unwrap_or("")),
                         "expires_at": "2026-12-07T10:00:00Z"}))
@@ -1397,6 +1458,7 @@ mod tests {
         let app: Router = Router::new()
             .route("/api/v1/oumoum/screenings", axum::routing::post(create))
             .route("/api/v1/oumoum/screenings/{id}", delete(remove))
+            .route("/api/v1/oumoum/submissions/{id}", delete(remove_submission))
             .route("/api/v1/oumoum/screenings/{id}/handoff", axum::routing::post(hand));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1426,6 +1488,9 @@ mod tests {
 
         assert_eq!(portal.delete_screening("ks_1").await, Ok(true));
         assert_eq!(portal.delete_screening("ks_2").await, Ok(false));
+        assert_eq!(portal.delete_submission(SUBMISSION).await, Ok(true));
+        assert_eq!(portal.delete_submission("0b7e9c1a-2f4d-4e8b-9a6c-1d2e3f4a5b6c").await, Ok(false));
+        assert!(matches!(wrong_key.delete_submission(SUBMISSION).await, Err(PortalError::Refused { status: 401, .. })));
         let ack = portal
             .handoff("ks_1", &HandoffBody { rule_id: "R3-high".into(), package_id: "SLEEP CHECK PLUS".into() })
             .await
@@ -1461,6 +1526,59 @@ mod tests {
         for base in ["http://host.docker.internal:8080/v1", "http://host.docker.internal:8080/v1/", "http://host.docker.internal:8080"] {
             assert_eq!(chat_url(base), "http://host.docker.internal:8080/v1/chat/completions", "{base}");
         }
+    }
+
+    // ── delete by submission (spec v1.4 item 2a) ────────────────────────
+
+    const SUBMISSION: &str = "3f1c2b9e-8d47-4a1b-9c2e-5f6a7b8c9d0e";
+
+    #[tokio::test]
+    async fn deleting_by_submission_passes_on_and_reports_what_happened() {
+        let r = rig();
+        let path = format!("/submissions/{SUBMISSION}");
+        let (code, v) = call(&r.app, "DELETE", &path, None, AUTH).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["tool_name"], TOOL_SCREENING);
+        assert_eq!(v["data"], json!({"deleted": true}));
+        assert_eq!(r.portal.submissions_deleted.lock().unwrap().as_slice(), [SUBMISSION]);
+
+        // Nothing there, or only a tombstone now: not an error.
+        *r.portal.submission_deletes.lock().unwrap() = vec![Ok(false)];
+        let (code, v) = call(&r.app, "DELETE", &path, None, AUTH).await;
+        assert_eq!((code, v["status"].as_str(), v["data"]["deleted"].as_bool()), (StatusCode::OK, Some("ok"), Some(false)));
+    }
+
+    #[tokio::test]
+    async fn deleting_by_submission_retries_an_unknown_outcome_once_and_never_a_refusal() {
+        let r = rig();
+        let path = format!("/submissions/{SUBMISSION}");
+        *r.portal.submission_deletes.lock().unwrap() = vec![unknown(), Ok(true)];
+        let (code, v) = call(&r.app, "DELETE", &path, None, AUTH).await;
+        assert_eq!((code, v["data"]["deleted"].as_bool()), (StatusCode::OK, Some(true)));
+        assert_eq!(r.portal.submissions_deleted.lock().unwrap().len(), 2, "retried once");
+
+        let r = rig();
+        *r.portal.submission_deletes.lock().unwrap() = vec![unknown()];
+        let (code, v) = call(&r.app, "DELETE", &path, None, AUTH).await;
+        assert_eq!((code, v["status"].as_str()), (StatusCode::GATEWAY_TIMEOUT, Some("error")));
+
+        let r = rig();
+        *r.portal.submission_deletes.lock().unwrap() = vec![refused(401)];
+        let (code, _) = call(&r.app, "DELETE", &path, None, AUTH).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.portal.submissions_deleted.lock().unwrap().len(), 1, "a refusal is final");
+    }
+
+    #[tokio::test]
+    async fn deleting_by_submission_needs_a_uuid_and_the_kiosk_key() {
+        let r = rig();
+        for bad in ["not-a-uuid", "a%2Fb", "3F1C2B9E-8D47-1A1B-9C2E-5F6A7B8C9D0E"] {
+            let (code, _) = call(&r.app, "DELETE", &format!("/submissions/{bad}"), None, AUTH).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (code, _) = call(&r.app, "DELETE", &format!("/submissions/{SUBMISSION}"), None, &[("x-tenant-id", "megacare")]).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        assert!(r.portal.submissions_deleted.lock().unwrap().is_empty());
     }
 
     // ── warm-up ─────────────────────────────────────────────────────────
@@ -1552,9 +1670,9 @@ mod tests {
     ///   routes::oumoum::tests::live_admin_round_trip -- --ignored --exact
     /// ```
     ///
-    /// It stores one test record (kiosk_id `mimir-e2e-test`) and always
-    /// deletes it at the end; two more requests are refused by the admin
-    /// and store nothing. Prints status codes only, never the key.
+    /// It stores two test records (kiosk_id `mimir-e2e-test`) and deletes
+    /// both; three more requests are refused by the admin and store
+    /// nothing. Prints status codes only, never the key.
     #[tokio::test]
     #[ignore = "needs OUMOUM_E2E_PORTAL_URL and OUMOUM_E2E_PORTAL_KEY; writes to that admin"]
     async fn live_admin_round_trip() {
@@ -1673,6 +1791,32 @@ mod tests {
             code == StatusCode::OK && v["status"] == "partial" && v["data"]["booking_url"] == plain,
             format!("handoff after delete: {code} {}", v["status"]),
         );
+
+        // 6. Delete by submission (spec v1.4 item 2a). Before any POST: a
+        // tombstone, so the late POST stores nothing.
+        let early = uuid::Uuid::new_v4().to_string();
+        let (code, v) = send("DELETE", format!("/submissions/{early}"), None).await;
+        check(code == StatusCode::OK && v["data"]["deleted"] == false, format!("delete unseen submission first: {code} {}", v["data"]));
+        let (code, v) = send("POST", "/screenings".into(), Some(screening_at(&early, now))).await;
+        check(
+            code == StatusCode::GONE && v["data"]["stored"] == false,
+            format!("POST after its submission was deleted: {code} {}", v["data"]),
+        );
+        // With a live record: it goes, and the record id is gone too.
+        let late = uuid::Uuid::new_v4().to_string();
+        let (code, v) = send("POST", "/screenings".into(), Some(screening_at(&late, now))).await;
+        let second = v["data"]["record_id"].as_str().map(str::to_string);
+        check(code == StatusCode::OK && second.is_some(), format!("store second: {code} record_id={second:?}"));
+        let (code, v) = send("DELETE", format!("/submissions/{late}"), None).await;
+        let by_submission = code == StatusCode::OK && v["data"]["deleted"] == true;
+        check(by_submission, format!("delete second by submission: {code} {}", v["data"]));
+        if let Some(id) = &second {
+            let (code, v) = send("DELETE", format!("/screenings/{id}"), None).await;
+            check(
+                code == StatusCode::OK && v["data"]["deleted"] == !by_submission,
+                format!("second record afterwards (deleted here only if 2a failed): {code} {}", v["data"]),
+            );
+        }
 
         assert!(deleted, "record {record_id} may still be on the admin; delete it by hand");
         assert!(failures.is_empty(), "{failures:#?}");
