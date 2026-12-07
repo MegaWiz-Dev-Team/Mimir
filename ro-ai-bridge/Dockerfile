@@ -27,6 +27,7 @@ COPY ro-ai-bridge/ro-ai-domain-medical ro-ai-domain-medical/
 # cargo errors "failed to load manifest for workspace member".
 COPY ro-ai-bridge/skuggi-core skuggi-core/
 COPY ro-ai-bridge/mimir-text-metrics mimir-text-metrics/
+COPY ro-ai-bridge/mimir-oumoum mimir-oumoum/
 COPY ro-ai-bridge/config config/
 COPY ro-ai-bridge/migrations migrations/
 
