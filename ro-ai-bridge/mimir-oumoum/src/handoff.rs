@@ -1,4 +1,4 @@
-//! Screen O6, "สนใจตรวจ": hand the screening over to Mega Care.
+//! Screen O6: hand the screening over to Mega Care.
 //!
 //! The person's record is already in the admin backend (see
 //! [`crate::screening`]); the handoff asks the admin for a short-lived ref on
@@ -6,11 +6,15 @@
 //! admin API contract). The person names themself later, on their
 //! own phone, by logging in to LINE.
 //!
+//! Since spec v1.5 (item 11) the kiosk hands over everyone who consented.
+//! `rule_id` and `package_id` come as a pair, only when a package was
+//! recommended; exactly one of them is refused.
+//!
 //! The kiosk still sends the answers and scores, because Mimir checks that
 //! the rule and package it was shown are what the rules give for these
-//! answers. The admin gets only `{rule_id, package_id}`. Without a
-//! `record_id` (the person used the kiosk without storing data) nothing is
-//! sent and the kiosk shows the plain booking link.
+//! answers. The admin gets only `{rule_id, package_id}`, or `{}` without a
+//! package. Without a `record_id` (the person used the kiosk without storing
+//! data) nothing is sent and the kiosk shows the plain booking link.
 
 use std::collections::BTreeMap;
 
@@ -26,8 +30,12 @@ pub struct HandoffRequest {
     pub score_low: i64,
     pub score_high: i64,
     pub items: BTreeMap<String, Option<i64>>,
-    pub package_id: String,
-    pub rule_id: String,
+    /// With `rule_id` when a package was recommended; both absent (or both
+    /// null) otherwise.
+    #[serde(default)]
+    pub package_id: Option<String>,
+    #[serde(default)]
+    pub rule_id: Option<String>,
     pub kiosk_id: String,
     /// The admin record from `POST /screenings`; absent = nothing stored.
     #[serde(default)]
@@ -42,29 +50,52 @@ pub struct HandoffPlan {
     pub body: HandoffBody,
 }
 
-/// What the admin backend receives on `POST /screenings/{record_id}/handoff`.
+/// What the admin backend receives on `POST /screenings/{record_id}/handoff`:
+/// both fields, or neither (left out of the JSON) when no package was
+/// recommended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HandoffBody {
-    pub rule_id: String,
-    pub package_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_id: Option<String>,
+}
+
+/// `rule_id` and `package_id` come together or not at all. The route
+/// answers 422 when only one came, and sends nothing.
+pub fn check_package_pair(req: &HandoffRequest) -> Result<(), InputError> {
+    match (&req.rule_id, &req.package_id) {
+        (Some(_), None) | (None, Some(_)) => Err(InputError(
+            "rule_id and package_id go together: send both, or neither when no package was recommended".into(),
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub fn validate(req: &HandoffRequest) -> Result<HandoffPlan, InputError> {
+    check_package_pair(req)?;
     let answers = recommend::validate(&RecommendRequest {
         score_low: req.score_low,
         score_high: req.score_high,
         items: req.items.clone(),
     })?;
     let rule = recommend::rule_for(&answers);
-    if rule.id != req.rule_id {
-        return Err(InputError(format!(
-            "rule_id {} does not match these answers (the rules give {})",
-            req.rule_id, rule.id
-        )));
-    }
-    if !rule.picks.iter().any(|(id, _)| *id == req.package_id) {
-        return Err(InputError(format!("package {} is not one {} recommends", req.package_id, rule.id)));
-    }
+    let body = match (&req.rule_id, &req.package_id) {
+        (Some(rule_id), Some(package_id)) => {
+            if rule.id != rule_id {
+                return Err(InputError(format!(
+                    "rule_id {rule_id} does not match these answers (the rules give {})",
+                    rule.id
+                )));
+            }
+            if !rule.picks.iter().any(|(id, _)| id == package_id) {
+                return Err(InputError(format!("package {package_id} is not one {} recommends", rule.id)));
+            }
+            HandoffBody { rule_id: Some(rule.id.to_string()), package_id: Some(package_id.clone()) }
+        }
+        // No package recommended: the answers are checked above; nothing to match.
+        _ => HandoffBody { rule_id: None, package_id: None },
+    };
     let k = &req.kiosk_id;
     let kiosk_ok = (1..=40).contains(&k.len())
         && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
@@ -79,7 +110,7 @@ pub fn validate(req: &HandoffRequest) -> Result<HandoffPlan, InputError> {
     Ok(HandoffPlan {
         record_id: req.record_id.clone(),
         kiosk_id: k.clone(),
-        body: HandoffBody { rule_id: rule.id.to_string(), package_id: req.package_id.clone() },
+        body,
     })
 }
 
@@ -97,8 +128,8 @@ mod tests {
             score_low: 5,
             score_high: 6,
             items,
-            package_id: package.into(),
-            rule_id: rule.into(),
+            package_id: Some(package.into()),
+            rule_id: Some(rule.into()),
             kiosk_id: kiosk.into(),
             record_id: Some("ks_abc123".into()),
         }
@@ -108,7 +139,7 @@ mod tests {
     fn a_package_the_rules_gave_is_handed_over() {
         let p = validate(&req("R3-high", recommend::PKG_HOME_TEST_WITH_DOCTOR, "kiosk-01")).unwrap();
         assert_eq!(p.record_id.as_deref(), Some("ks_abc123"));
-        assert_eq!(p.body, HandoffBody { rule_id: "R3-high".into(), package_id: recommend::PKG_HOME_TEST_WITH_DOCTOR.into() });
+        assert_eq!(p.body, HandoffBody { rule_id: Some("R3-high".into()), package_id: Some(recommend::PKG_HOME_TEST_WITH_DOCTOR.into()) });
         // The second pick of the same rule is fine too.
         assert!(validate(&req("R3-high", recommend::PKG_DOCTOR, "kiosk-01")).is_ok());
     }
@@ -166,5 +197,48 @@ mod tests {
     fn unknown_fields_are_refused() {
         let bad = r#"{"score_low":0,"score_high":0,"items":{},"package_id":"x","rule_id":"x","kiosk_id":"k","phone":"0812345678"}"#;
         assert!(serde_json::from_str::<HandoffRequest>(bad).is_err());
+    }
+
+    const HIGH: &str = r#"{"S":1,"T":1,"O":0,"P":1,"B":0,"A":1,"N":0,"G":1}"#;
+    const LOW: &str = r#"{"S":1,"T":0,"O":0,"P":0,"B":0,"A":0,"N":0,"G":0}"#;
+
+    /// A kiosk body with these answers plus `extra` (rule_id / package_id).
+    fn body(score: i64, items: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut v = serde_json::json!({"score_low": score, "score_high": score, "items": serde_json::from_str::<serde_json::Value>(items).unwrap(),
+                                       "kiosk_id": "kiosk-01", "record_id": "ks_abc123"});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn without_a_package_the_answers_are_checked_and_the_admin_gets_neither_field() {
+        // High risk with no package shown (none could be listed) and low risk
+        // (no package to show): both handed over, fields absent or both null.
+        for (score, items) in [(5, HIGH), (1, LOW)] {
+            for extra in [serde_json::json!({}), serde_json::json!({"rule_id": null, "package_id": null})] {
+                let r: HandoffRequest = serde_json::from_value(body(score, items, extra.clone())).expect("a body without a package parses");
+                let p = validate(&r).unwrap();
+                assert_eq!(p.record_id.as_deref(), Some("ks_abc123"));
+                assert_eq!(serde_json::to_value(&p.body).unwrap(), serde_json::json!({}), "score {score}, {extra}");
+            }
+        }
+        let r: HandoffRequest = serde_json::from_value(body(4, HIGH, serde_json::json!({}))).expect("parses");
+        assert!(validate(&r).is_err(), "the score must still match the items");
+    }
+
+    #[test]
+    fn only_one_of_rule_and_package_is_refused() {
+        for extra in [
+            serde_json::json!({"rule_id": "R3-high"}),
+            serde_json::json!({"package_id": recommend::PKG_DOCTOR}),
+            serde_json::json!({"rule_id": "R3-high", "package_id": null}),
+            serde_json::json!({"rule_id": null, "package_id": recommend::PKG_DOCTOR}),
+        ] {
+            let r: HandoffRequest = serde_json::from_value(body(5, HIGH, extra.clone())).expect("parses");
+            let e = validate(&r).unwrap_err();
+            assert!(e.0.contains("rule_id and package_id go together"), "{extra}: {e}");
+        }
     }
 }

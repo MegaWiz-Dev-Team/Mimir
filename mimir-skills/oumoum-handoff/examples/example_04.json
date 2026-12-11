@@ -1,0 +1,31 @@
+{
+  "_comment": "No package was recommended (low risk here; the same when packages could not be listed). The kiosk sends neither rule_id nor package_id. The answers are still checked, and Mega Care gets an empty body: a 24 h ref and a link to the result, with no package in it. Values are placeholders.",
+  "input": {
+    "score_low": 1,
+    "score_high": 1,
+    "items": {
+      "S": 1,
+      "T": 0,
+      "O": 0,
+      "P": 0,
+      "B": 0,
+      "A": 0,
+      "N": 0,
+      "G": 0
+    },
+    "kiosk_id": "neckcheck-kiosk-1",
+    "record_id": "ks_EXAMPLE04"
+  },
+  "sent_to_mega_care": {},
+  "expected_output": {
+    "tool_name": "oumoum_handoff",
+    "status": "ok",
+    "data": {
+      "ref": "EXAMPLE-ref-128bit",
+      "booking_url": "https://booking.example/?ref=EXAMPLE-ref-128bit",
+      "expires_at": "2026-12-12T14:00:00Z"
+    },
+    "sources": [],
+    "latency_ms": 410
+  }
+}

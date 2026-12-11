@@ -1,0 +1,28 @@
+{
+  "_comment": "rule_id without package_id (or the other way round) is refused with HTTP 422. Nothing is sent to Mega Care.",
+  "input": {
+    "score_low": 5,
+    "score_high": 5,
+    "items": {
+      "S": 1,
+      "T": 1,
+      "O": 0,
+      "P": 1,
+      "B": 0,
+      "A": 1,
+      "N": 0,
+      "G": 1
+    },
+    "rule_id": "R3-high",
+    "kiosk_id": "neckcheck-kiosk-1",
+    "record_id": "ks_EXAMPLE01"
+  },
+  "expected_output": {
+    "tool_name": "oumoum_handoff",
+    "status": "error",
+    "data": {},
+    "sources": [],
+    "latency_ms": 0,
+    "error_message": "rule_id and package_id go together: send both, or neither when no package was recommended"
+  }
+}
