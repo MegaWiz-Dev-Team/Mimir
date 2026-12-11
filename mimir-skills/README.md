@@ -50,5 +50,5 @@ mimir-skills/
 | `cpic-pharmacogenomics` | S2 | pending |
 | `oumoum-ask` (+ starters) | api 1.12.0 | built, not deployed — served by mimir-api `/api/v1/oumoum`, not Hermodr |
 | `oumoum-recommend` | api 1.12.0 | built, not deployed |
-| `oumoum-handoff` | api 1.12.0 | built, not deployed (Mega Care admin API) |
+| `oumoum-handoff` | api 1.16.0 | built, not deployed (Mega Care admin API) |
 | `oumoum-screening` | api 1.12.0 | built, not deployed (Mega Care admin API) |
