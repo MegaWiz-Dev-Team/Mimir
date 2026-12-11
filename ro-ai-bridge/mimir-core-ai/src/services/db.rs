@@ -10,7 +10,7 @@ use crate::models::model_config::ModelConfig;
 pub async fn init_db() -> Result<MySqlPool> {
     let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
 
-    info!("🔌 Connecting to database: {}", database_url);
+    info!("🔌 Connecting to database: {}", redacted_database_url(&database_url));
 
     let pool = MySqlPoolOptions::new()
         .max_connections(50)
@@ -25,6 +25,22 @@ pub async fn init_db() -> Result<MySqlPool> {
 
     info!("✅ Database migrations applied");
     Ok(pool)
+}
+
+/// The database URL as it may appear in a log: the password is replaced by `***`.
+/// A URL that does not parse, or has no host, is never echoed: its text may hold the password.
+pub fn redacted_database_url(database_url: &str) -> String {
+    const NOT_SHOWN: &str = "<database url not shown>";
+    let Ok(mut url) = url::Url::parse(database_url) else {
+        return NOT_SHOWN.to_string();
+    };
+    if !url.has_host() {
+        return NOT_SHOWN.to_string();
+    }
+    if url.password().is_some() && url.set_password(Some("***")).is_err() {
+        return NOT_SHOWN.to_string();
+    }
+    url.to_string()
 }
 
 // ─── Model Config Functions ────────────────────────────────────────────────────
