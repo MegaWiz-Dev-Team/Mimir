@@ -3,7 +3,7 @@
 //!   POST /api/v1/oumoum/ask        screen O7: a question → a checked card
 //!   GET  /api/v1/oumoum/starters   screen O7: the first question buttons
 //!   POST /api/v1/oumoum/recommend  screen O6: packages by fixed rules
-//!   POST /api/v1/oumoum/handoff    screen O6 "สนใจตรวจ": score → Mega Care
+//!   POST /api/v1/oumoum/handoff    screen O6: score → Mega Care, a QR for the result
 //!   GET  /api/v1/oumoum/speech     the ready-made clips of Oum Oum speaking
 //!   GET  /api/v1/oumoum/speech/{file}  one clip (only files in the index)
 //!
@@ -729,24 +729,41 @@ async fn handoff_handler(State(s): State<Arc<Oumoum>>, headers: HeaderMap, body:
 async fn handoff_inner(s: &Oumoum, headers: &HeaderMap, body: &Bytes, t0: Instant) -> Result<Response, Response> {
     s.authorize(TOOL_HANDOFF, headers)?;
     let req: HandoffRequest = parse(TOOL_HANDOFF, body)?;
+    // Only one of rule_id / package_id: 422, and nothing is sent.
+    handoff::check_package_pair(&req)
+        .map_err(|e| reply(StatusCode::UNPROCESSABLE_ENTITY, ToolResult::error(TOOL_HANDOFF, e.to_string())))?;
     let plan = handoff::validate(&req).map_err(|e| bad_input(TOOL_HANDOFF, e))?;
+    let rule_id = plan.body.rule_id.as_deref().unwrap_or("-");
+    let package_id = plan.body.package_id.as_deref().unwrap_or("-");
     let why = match &plan.record_id {
         // Nothing stored for this person: nothing to hand over.
         None => "no record_id (nothing stored)".to_string(),
         Some(record_id) => match tokio::time::timeout(PORTAL_TIMEOUT, s.portal.handoff(record_id, &plan.body)).await {
             Ok(Ok(ack)) => {
                 let latency = ms(t0);
-                info!(rule_id = %plan.body.rule_id, package_id = %plan.body.package_id, record_id = %record_id,
+                info!(rule_id = %rule_id, package_id = %package_id, record_id = %record_id,
                       latency_ms = latency, "oumoum handoff: sent");
                 let data = serde_json::to_value(&ack).unwrap_or_default();
                 return Ok(reply(StatusCode::OK, ToolResult::new(TOOL_HANDOFF, Status::Ok, data, vec![]).with_latency(latency)));
+            }
+            // An admin that does not yet take a handoff without a package
+            // answers 422. Pass it on: the plain link would not carry the
+            // result, so the kiosk shows no QR.
+            Ok(Err(PortalError::Refused { status: 422, .. })) if plan.body.package_id.is_none() => {
+                let latency = ms(t0);
+                warn!(record_id = %record_id, kiosk_id = %plan.kiosk_id, latency_ms = latency,
+                      "oumoum handoff without a package refused by admin (422)");
+                return Err(reply(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    ToolResult::error(TOOL_HANDOFF, "admin refused a handoff without a package (422)").with_latency(latency),
+                ));
             }
             Ok(Err(e)) => e.to_string(),
             Err(_) => "timed out".to_string(),
         },
     };
     let latency = ms(t0);
-    warn!(rule_id = %plan.body.rule_id, kiosk_id = %plan.kiosk_id, latency_ms = latency, "oumoum handoff not sent: {why}");
+    warn!(rule_id = %rule_id, kiosk_id = %plan.kiosk_id, latency_ms = latency, "oumoum handoff not sent: {why}");
     match &s.booking_url {
         Some(url) => {
             let data = json!({"ref": null, "booking_url": url, "expires_at": null});
@@ -1432,7 +1449,7 @@ mod tests {
         assert_eq!(v["data"]["ref"], "R4nd0mRef12");
         let handed = r.portal.handed.lock().unwrap();
         assert_eq!(handed[0].0, "ks_1");
-        assert_eq!(handed[0].1, HandoffBody { rule_id: "R3-high".into(), package_id: recommend::PKG_HOME_TEST_WITH_DOCTOR.into() });
+        assert_eq!(handed[0].1, HandoffBody { rule_id: Some("R3-high".into()), package_id: Some(recommend::PKG_HOME_TEST_WITH_DOCTOR.into()) });
     }
 
     #[tokio::test]
@@ -1475,6 +1492,86 @@ mod tests {
         let (code, _) = post(&r, "/handoff", body).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert!(r.portal.handed.lock().unwrap().is_empty());
+    }
+
+    /// Spec v1.5: the QR is for everyone who consented. With no package
+    /// recommended the kiosk sends neither rule_id nor package_id.
+    fn no_package_body(answers: &str, score: i64) -> Value {
+        let mut body = handoff_body();
+        let o = body.as_object_mut().unwrap();
+        o.remove("package_id");
+        o.remove("rule_id");
+        body["items"] = items(answers);
+        body["score_low"] = json!(score);
+        body["score_high"] = json!(score);
+        body
+    }
+
+    #[tokio::test]
+    async fn a_handoff_without_a_package_is_sent_with_neither_field() {
+        // High risk with no package shown, low risk, and low risk with both null.
+        for (answers, score, nulls) in [("S1 T1 O0 P1 B0 A1 N0 G1", 5, false), ("S1 T0 O0 P0 B0 A0 N0 G0", 1, false), ("S1 T0 O0 P0 B0 A0 N0 G0", 1, true)] {
+            let r = rig();
+            *r.portal.handoff.lock().unwrap() = Ok(HandoffAck {
+                reference: "R4nd0mRef12".into(),
+                booking_url: "https://booking.example/?ref=R4nd0mRef12".into(),
+                expires_at: Some("2026-12-12T10:00:00Z".into()),
+            });
+            let mut body = no_package_body(answers, score);
+            if nulls {
+                body["rule_id"] = Value::Null;
+                body["package_id"] = Value::Null;
+            }
+            let (code, v) = post(&r, "/handoff", body).await;
+            assert_eq!(code, StatusCode::OK, "{answers} nulls={nulls}: {v}");
+            assert_eq!(v["status"], "ok");
+            assert_eq!(v["data"]["ref"], "R4nd0mRef12");
+            let handed = r.portal.handed.lock().unwrap();
+            assert_eq!(handed.len(), 1);
+            assert_eq!(handed[0].0, "ks_1");
+            assert_eq!(serde_json::to_value(&handed[0].1).unwrap(), json!({}), "neither field goes to the admin");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_one_of_rule_and_package_is_a_422_and_the_admin_is_not_called() {
+        for (field, null) in [("package_id", false), ("rule_id", false), ("package_id", true), ("rule_id", true)] {
+            let r = rig();
+            let mut body = handoff_body();
+            if null {
+                body[field] = Value::Null;
+            } else {
+                body.as_object_mut().unwrap().remove(field);
+            }
+            let (code, v) = post(&r, "/handoff", body).await;
+            assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{field} null={null}: {v}");
+            assert_eq!((v["status"].as_str(), v["tool_name"].as_str()), (Some("error"), Some(TOOL_HANDOFF)));
+            assert!(v["error_message"].as_str().unwrap_or("").contains("rule_id and package_id"), "{v}");
+            assert!(r.portal.handed.lock().unwrap().is_empty(), "nothing is sent");
+        }
+    }
+
+    /// Until the admin takes a handoff without a package it answers 422. The
+    /// kiosk gets that 422 and shows no QR; the plain link is not offered.
+    #[tokio::test]
+    async fn an_admin_422_to_a_handoff_without_a_package_reaches_the_kiosk_as_422() {
+        let r = rig();
+        *r.portal.handoff.lock().unwrap() = refused(422);
+        let (code, v) = post(&r, "/handoff", no_package_body("S1 T0 O0 P0 B0 A0 N0 G0", 1)).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert_eq!(v["status"], "error");
+        assert!(v["data"].get("booking_url").is_none(), "{v}");
+        assert_eq!(r.portal.handed.lock().unwrap().len(), 1);
+    }
+
+    /// Guard: with a package, an admin 422 still gives the plain link.
+    #[tokio::test]
+    async fn with_a_package_an_admin_422_still_gives_the_plain_link() {
+        let r = rig();
+        *r.portal.handoff.lock().unwrap() = refused(422);
+        let (code, v) = post(&r, "/handoff", handoff_body()).await;
+        assert_eq!((code, v["status"].as_str()), (StatusCode::OK, Some("partial")));
+        assert_eq!(v["data"]["booking_url"], "https://liff.example/booking");
     }
 
     // ── screenings ──────────────────────────────────────────────────────
@@ -1712,7 +1809,7 @@ mod tests {
         assert_eq!(portal.delete_submission("0b7e9c1a-2f4d-4e8b-9a6c-1d2e3f4a5b6c").await, Ok(false));
         assert!(matches!(wrong_key.delete_submission(SUBMISSION).await, Err(PortalError::Refused { status: 401, .. })));
         let ack = portal
-            .handoff("ks_1", &HandoffBody { rule_id: "R3-high".into(), package_id: "SLEEP CHECK PLUS".into() })
+            .handoff("ks_1", &HandoffBody { rule_id: Some("R3-high".into()), package_id: Some("SLEEP CHECK PLUS".into()) })
             .await
             .unwrap();
         assert_eq!(ack.reference, "ref-ks_1");
@@ -1725,6 +1822,39 @@ mod tests {
         let req: ScreeningRequest = serde_json::from_value(screening_body()).unwrap();
         assert!(matches!(no_key.create_screening(&req).await, Err(PortalError::Refused { status: 503, .. })));
         assert!(matches!(no_key.delete_screening("ks_1").await, Err(PortalError::Refused { status: 503, .. })));
+    }
+
+    /// On the wire, no package = an empty JSON body. An admin that still
+    /// wants both fields answers 422, which comes back as `Refused`.
+    #[tokio::test]
+    async fn the_admin_client_sends_an_empty_body_without_a_package() {
+        let seen: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(vec![]));
+        let log = seen.clone();
+        let hand = move |UrlPath(id): UrlPath<String>, Json(v): Json<Value>| {
+            let log = log.clone();
+            async move {
+                log.lock().unwrap().push(v.clone());
+                let both = v["rule_id"].is_string() && v["package_id"].is_string();
+                if id == "ks_old" && !both {
+                    return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "field required"}))).into_response();
+                }
+                Json(json!({"ref": format!("ref-{id}"), "booking_url": "https://booking.example/", "expires_at": null})).into_response()
+            }
+        };
+        let app: Router = Router::new().route("/api/v1/oumoum/screenings/{id}/handoff", axum::routing::post(hand));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let portal = MegaCarePortal::new(reqwest::Client::new(), Some(base), Some("k1".into()));
+
+        let req: HandoffRequest = serde_json::from_value(
+            json!({"score_low": 1, "score_high": 1, "items": items("S1 T0 O0 P0 B0 A0 N0 G0"), "kiosk_id": "kiosk-01"}),
+        )
+        .expect("a body without a package parses");
+        let plan = handoff::validate(&req).unwrap();
+        assert_eq!(portal.handoff("ks_new", &plan.body).await.unwrap().reference, "ref-ks_new");
+        assert!(matches!(portal.handoff("ks_old", &plan.body).await, Err(PortalError::Refused { status: 422, .. })));
+        assert_eq!(*seen.lock().unwrap(), vec![json!({}), json!({})]);
     }
 
     // ── data dir ────────────────────────────────────────────────────────

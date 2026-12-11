@@ -22,13 +22,14 @@
     "SkillInput": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["score_low", "score_high", "items", "package_id", "rule_id", "kiosk_id"],
+      "required": ["score_low", "score_high", "items", "kiosk_id"],
+      "dependencies": { "package_id": ["rule_id"], "rule_id": ["package_id"] },
       "properties": {
         "score_low": { "type": "integer", "minimum": 0, "maximum": 8 },
         "score_high": { "type": "integer", "minimum": 0, "maximum": 8 },
         "items": { "$ref": "../oumoum-recommend/schema.json#/definitions/SkillInput/properties/items" },
-        "package_id": { "type": "string" },
-        "rule_id": { "type": "string" },
+        "package_id": { "type": ["string", "null"], "description": "With rule_id when a package was recommended; both absent or both null otherwise. Exactly one of the two = 422" },
+        "rule_id": { "type": ["string", "null"], "description": "The rule these answers give; sent only together with package_id" },
         "kiosk_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,40}$" },
         "record_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$", "description": "From oumoum-screening; absent = nothing stored, nothing sent" }
       }
