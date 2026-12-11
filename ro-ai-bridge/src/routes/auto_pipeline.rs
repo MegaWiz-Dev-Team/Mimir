@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::routes::sources::pageindex::generate_tree;
 use crate::routes::sources::{call_llm_api_with_logging, infer_api_base};
 use crate::routes::tenant::extract_tenant_id;
-use crate::routes::vector::embed_texts;
+use crate::routes::vector::{check_chunk_point_owners, embed_texts};
 use mimir_core_ai::services::db::DbPool;
 use mimir_core_ai::services::qdrant::QdrantService;
 
@@ -279,7 +279,23 @@ pub async fn run_pipeline_for_source(
         let mut embedded = 0i64;
         let mut embed_error = false;
 
-        for chunk_batch in chunks.chunks(batch_size) {
+        // The point id is the chunk id: check every id before writing any,
+        // and embed nothing if one holds a point of another tenant or source.
+        let owner_check = check_chunk_point_owners(
+            &qdrant,
+            "source_chunks",
+            &tenant_clone,
+            chunks.iter().map(|(chunk_id, _, _)| (*chunk_id, source_id)),
+        )
+        .await;
+        let refusal = owner_check.err().map(|refusal| refusal.to_string());
+        if let Some(reason) = &refusal {
+            error!("Step 2 refused for source {}: {}", source_id, reason);
+            embed_error = true;
+        }
+        let to_embed: &[(i64, String, Option<i32>)] = if embed_error { &[] } else { &chunks };
+
+        for chunk_batch in to_embed.chunks(batch_size) {
             let texts: Vec<String> = chunk_batch
                 .iter()
                 .map(|(_, content, _)| content.clone())
@@ -326,6 +342,7 @@ pub async fn run_pipeline_for_source(
         }
 
         if embed_error {
+            let reason = refusal.as_deref().unwrap_or("Embedding failed");
             log_step_result(
                 &pool_clone,
                 &run_id_clone,
@@ -333,10 +350,10 @@ pub async fn run_pipeline_for_source(
                 "failed",
                 embedded,
                 step2_start.elapsed().as_millis() as i64,
-                Some("Embedding failed"),
+                Some(reason),
             )
             .await;
-            pipeline_error = Some("Embedding failed".into());
+            pipeline_error = Some(reason.into());
         } else {
             log_step_result(
                 &pool_clone,

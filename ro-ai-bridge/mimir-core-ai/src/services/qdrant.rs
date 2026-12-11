@@ -1,6 +1,7 @@
 use anyhow::Result;
 use reqwest::Client;
 use serde_json::json;
+use std::collections::HashMap;
 use std::env;
 use tracing::info;
 
@@ -25,6 +26,11 @@ impl QdrantService {
             }
         });
 
+        Self::with_base_url(&base_url)
+    }
+
+    /// A service for the Qdrant at `base_url`, whatever the environment says.
+    pub fn with_base_url(base_url: &str) -> Self {
         Self {
             client: Client::new(),
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -337,4 +343,85 @@ impl QdrantService {
 
         Ok(())
     }
+
+    /// The ids among `wanted` that already hold a point of another owner.
+    ///
+    /// An upsert replaces whatever point holds an id, whoever it belongs to,
+    /// so a writer calls this first and writes nothing while the answer is
+    /// not empty. An id with no point is free, and a point of the same tenant
+    /// and source is a re-embed. A point whose payload names no readable
+    /// owner counts as another owner's. A collection that does not exist
+    /// holds no points.
+    pub async fn foreign_point_ids(
+        &self,
+        collection_name: &str,
+        wanted: &[(u64, PointOwner)],
+    ) -> Result<Vec<u64>> {
+        let url = format!("{}/collections/{}/points", self.base_url, collection_name);
+        let mut foreign = Vec::new();
+        for batch in wanted.chunks(OWNER_CHECK_BATCH) {
+            let ids: Vec<u64> = batch.iter().map(|(id, _)| *id).collect();
+            let body = json!({
+                "ids": ids,
+                "with_payload": ["tenant_id", "source_id"],
+                "with_vector": false,
+            });
+            let resp = self.client.post(&url).json(&body).send().await?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let error = resp.text().await.unwrap_or_default();
+                return Err(anyhow::anyhow!(
+                    "Failed to read points for the owner check ({}): {}",
+                    status,
+                    error
+                ));
+            }
+            let found: serde_json::Value = resp.json().await?;
+            let points = found["result"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("Owner check: Qdrant sent no result list"))?;
+            let expected: HashMap<u64, &PointOwner> =
+                batch.iter().map(|(id, owner)| (*id, owner)).collect();
+            for point in points {
+                let Some(id) = point["id"].as_u64() else {
+                    continue;
+                };
+                let Some(owner) = expected.get(&id) else {
+                    continue;
+                };
+                if point_owner(&point["payload"]).as_ref() != Some(*owner) {
+                    foreign.push(id);
+                }
+            }
+        }
+        foreign.sort_unstable();
+        foreign.dedup();
+        Ok(foreign)
+    }
+}
+
+/// The tenant and source a point in a chunk collection belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PointOwner {
+    pub tenant_id: String,
+    pub source_id: i64,
+}
+
+/// How many ids one owner-check request asks Qdrant for.
+pub const OWNER_CHECK_BATCH: usize = 500;
+
+/// The owner a point's payload names, if it names one readably.
+fn point_owner(payload: &serde_json::Value) -> Option<PointOwner> {
+    let tenant_id = payload.get("tenant_id")?.as_str()?.to_string();
+    let source = payload.get("source_id")?;
+    let source_id = source
+        .as_i64()
+        .or_else(|| source.as_str().and_then(|s| s.trim().parse().ok()))?;
+    Some(PointOwner {
+        tenant_id,
+        source_id,
+    })
 }
