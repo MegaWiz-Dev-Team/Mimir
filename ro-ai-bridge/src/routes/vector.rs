@@ -10,7 +10,10 @@ use tracing::{error, info};
 use crate::routes::tenant::extract_tenant_id;
 use mimir_core_ai::{
     qa_qc::indexer::run_indexer,
-    services::{db::DbPool, qdrant::QdrantService},
+    services::{
+        db::DbPool,
+        qdrant::{PointOwner, QdrantService},
+    },
 };
 use serde::Deserialize;
 
@@ -599,6 +602,120 @@ async fn embed_chunks(
             .into_response();
     }
 
+    embed_and_upsert(&qdrant, &collection, &tenant_id, &chunks, |texts| {
+        let model = embed_model.clone();
+        async move { embed_texts(&texts, &model).await }
+    })
+    .await
+}
+
+/// Why a chunk write was refused before anything was written.
+#[derive(Debug)]
+pub enum OwnerCheckRefusal {
+    /// These point ids already hold points of another tenant or source.
+    Foreign(Vec<u64>),
+    /// Qdrant could not be read, so the ids could not be checked.
+    Unchecked(String),
+}
+
+/// How many refused ids a refusal lists; the count is always given.
+const LISTED_IDS: usize = 50;
+
+impl std::fmt::Display for OwnerCheckRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Foreign(ids) => {
+                let listed: Vec<String> =
+                    ids.iter().take(LISTED_IDS).map(|id| id.to_string()).collect();
+                let more = if ids.len() > LISTED_IDS {
+                    format!(" and {} more", ids.len() - LISTED_IDS)
+                } else {
+                    String::new()
+                };
+                write!(
+                    f,
+                    "{} point id(s) already hold a point of another tenant or source, \
+                     so nothing was written: {}{}",
+                    ids.len(),
+                    listed.join(", "),
+                    more
+                )
+            }
+            Self::Unchecked(e) => write!(
+                f,
+                "could not check who owns the target point ids, so nothing was written: {}",
+                e
+            ),
+        }
+    }
+}
+
+/// Check that writing these chunks, given as (chunk id, source id), of
+/// `tenant_id` into `collection` replaces no point of another tenant or
+/// source. The point id of a chunk is its chunk id.
+pub async fn check_chunk_point_owners(
+    qdrant: &QdrantService,
+    collection: &str,
+    tenant_id: &str,
+    chunks: impl IntoIterator<Item = (i64, i64)>,
+) -> Result<(), OwnerCheckRefusal> {
+    let wanted: Vec<(u64, PointOwner)> = chunks
+        .into_iter()
+        .map(|(chunk_id, source_id)| {
+            let owner = PointOwner {
+                tenant_id: tenant_id.to_string(),
+                source_id,
+            };
+            (chunk_id as u64, owner)
+        })
+        .collect();
+    match qdrant.foreign_point_ids(collection, &wanted).await {
+        Ok(ids) if ids.is_empty() => Ok(()),
+        Ok(ids) => Err(OwnerCheckRefusal::Foreign(ids)),
+        Err(e) => Err(OwnerCheckRefusal::Unchecked(e.to_string())),
+    }
+}
+
+/// Embed `chunks` (id, content, source_id) of `tenant_id` and upsert them into
+/// `collection`, one point per chunk, the point id being the chunk id.
+/// `embed` turns a batch of texts into one vector each.
+async fn embed_and_upsert<E, Fut>(
+    qdrant: &QdrantService,
+    collection: &str,
+    tenant_id: &str,
+    chunks: &[(i64, String, i64)],
+    embed: E,
+) -> axum::response::Response
+where
+    E: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Vec<f32>>, String>>,
+{
+    // Check every id before embedding anything, and write nothing if one of
+    // them holds a point of another tenant or source.
+    let ids = chunks.iter().map(|(id, _, source_id)| (*id, *source_id));
+    if let Err(refusal) = check_chunk_point_owners(qdrant, collection, tenant_id, ids).await {
+        error!(
+            "embed-chunks refused (tenant={}, collection={}): {}",
+            tenant_id, collection, refusal
+        );
+        let (status, listed): (axum::http::StatusCode, Vec<u64>) = match &refusal {
+            OwnerCheckRefusal::Foreign(ids) => (
+                axum::http::StatusCode::CONFLICT,
+                ids.iter().take(LISTED_IDS).copied().collect(),
+            ),
+            OwnerCheckRefusal::Unchecked(_) => (axum::http::StatusCode::BAD_GATEWAY, Vec::new()),
+        };
+        return (
+            status,
+            Json(serde_json::json!({
+                "embedded": 0,
+                "error": refusal.to_string(),
+                "foreign_point_ids": listed,
+            })),
+        )
+            .into_response();
+    }
+
     // Batch embed
     let batch_size = 64;
     let mut all_vectors: Vec<Vec<f32>> = Vec::new();
@@ -607,7 +724,7 @@ async fn embed_chunks(
             .iter()
             .map(|(_, content, _)| content.clone())
             .collect();
-        match embed_texts(&texts, &embed_model).await {
+        match embed(texts).await {
             Ok(vecs) => all_vectors.extend(vecs),
             Err(e) => {
                 return (
@@ -639,7 +756,7 @@ async fn embed_chunks(
     let mut embedded = 0;
     for batch in points.chunks(100) {
         let body = serde_json::json!({ "points": batch });
-        match qdrant.upsert_points(&collection, body).await {
+        match qdrant.upsert_points(collection, body).await {
             Ok(_) => embedded += batch.len(),
             Err(e) => {
                 error!("Qdrant upsert error: {}", e);
@@ -670,5 +787,126 @@ mod tests {
     #[tokio::test]
     async fn test_vector_routes_build() {
         assert!(true);
+    }
+
+    // ── embed_and_upsert must not overwrite another owner's point ─────────
+    //
+    // The point id is the chunk id, and a Qdrant upsert replaces whatever
+    // point holds an id. If the chunk counter ever falls below ids that old
+    // points still use (a database restored from an older backup, points
+    // left behind by a deleted source), an embed would silently replace
+    // another tenant's or another source's point.
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const COLLECTION: &str = "chunks_under_test";
+
+    fn point(id: u64, tenant: &str, source: i64) -> serde_json::Value {
+        serde_json::json!({"id": id, "payload": {"tenant_id": tenant, "source_id": source}})
+    }
+
+    /// A Qdrant whose owner read answers `existing` with `read_status`, and
+    /// which must receive exactly `upserts` upsert calls.
+    async fn fake_qdrant(read_status: u16, existing: serde_json::Value, upserts: u64) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/collections/{COLLECTION}/points")))
+            .respond_with(
+                ResponseTemplate::new(read_status)
+                    .set_body_json(serde_json::json!({"result": existing, "status": "ok"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/collections/{COLLECTION}/points")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"result": {"status": "completed"}, "status": "ok"})),
+            )
+            .expect(upserts)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Embeds chunks 10 and 11 of tenant_a, source 1. Returns the status, the
+    /// JSON body and how many times the embedder was called.
+    async fn embed_two_chunks(server: &MockServer) -> (StatusCode, serde_json::Value, usize) {
+        let qdrant = QdrantService::with_base_url(&server.uri());
+        let chunks = vec![(10, "first".to_string(), 1), (11, "second".to_string(), 1)];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let resp = embed_and_upsert(&qdrant, COLLECTION, "tenant_a", &chunks, move |texts: Vec<String>| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move { Ok::<_, String>(texts.iter().map(|_| vec![0.0_f32; 4]).collect()) }
+        })
+        .await;
+        let status = resp.status();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body, calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn refuses_to_overwrite_a_point_of_another_source_and_writes_nothing() {
+        // Chunk 10 is new, chunk 11's id holds a point of source 2.
+        let server = fake_qdrant(200, serde_json::json!([point(11, "tenant_a", 2)]), 0).await;
+        let (status, body, embed_calls) = embed_two_chunks(&server).await;
+        assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+        assert_eq!(body["embedded"], 0);
+        assert_eq!(body["foreign_point_ids"], serde_json::json!([11]));
+        assert_eq!(embed_calls, 0, "nothing is embedded once the check refuses");
+    }
+
+    #[tokio::test]
+    async fn refuses_to_overwrite_a_point_of_another_tenant_without_naming_it() {
+        let server = fake_qdrant(200, serde_json::json!([point(10, "tenant_b", 1)]), 0).await;
+        let (status, body, _) = embed_two_chunks(&server).await;
+        assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+        assert_eq!(body["foreign_point_ids"], serde_json::json!([10]));
+        assert!(
+            !body.to_string().contains("tenant_b"),
+            "the caller must not learn another tenant's id: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_to_overwrite_a_point_with_no_readable_owner() {
+        let server = fake_qdrant(200, serde_json::json!([{"id": 10, "payload": {}}]), 0).await;
+        let (status, body, _) = embed_two_chunks(&server).await;
+        assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+        assert_eq!(body["foreign_point_ids"], serde_json::json!([10]));
+    }
+
+    #[tokio::test]
+    async fn refuses_when_the_owner_check_cannot_read_qdrant() {
+        let server = fake_qdrant(500, serde_json::json!(null), 0).await;
+        let (status, body, embed_calls) = embed_two_chunks(&server).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
+        assert_eq!(body["embedded"], 0);
+        assert_eq!(embed_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn re_embeds_its_own_source() {
+        let existing = serde_json::json!([point(10, "tenant_a", 1), point(11, "tenant_a", 1)]);
+        let server = fake_qdrant(200, existing, 1).await;
+        let (status, body, _) = embed_two_chunks(&server).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["embedded"], 2);
+    }
+
+    #[tokio::test]
+    async fn writes_ids_that_hold_no_point() {
+        let server = fake_qdrant(200, serde_json::json!([]), 1).await;
+        let (status, body, _) = embed_two_chunks(&server).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["embedded"], 2);
     }
 }
