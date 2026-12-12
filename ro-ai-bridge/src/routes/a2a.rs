@@ -338,7 +338,7 @@ async fn get_chain_status(
     headers: HeaderMap,
     Path(chain_id): Path<String>,
 ) -> Result<Json<A2aChainStatus>, (StatusCode, Json<serde_json::Value>)> {
-    let _tenant_id = headers
+    let tenant_id = headers
         .get("X-Tenant-Id")
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| {
@@ -348,10 +348,16 @@ async fn get_chain_status(
 
     let service = A2aService::new(pool);
     match service.get_chain(&chain_id).await {
-        Ok(chain_status) => {
-            info!("Retrieved chain status: {}", chain_id);
-            Ok(Json(chain_status))
-        }
+        Ok(chain_status) => match chain_for_tenant(chain_status, tenant_id) {
+            Some(chain_status) => {
+                info!("Retrieved chain status: {}", chain_id);
+                Ok(Json(chain_status))
+            }
+            None => Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "Chain not found"})),
+            )),
+        },
         Err(e) => {
             if e.to_string().contains("not found") {
                 Err((
@@ -369,8 +375,77 @@ async fn get_chain_status(
     }
 }
 
+/// The chain, if `tenant_id` may see it: the tenant started it, or one of
+/// its dispatches came from or went to the tenant.
+fn chain_for_tenant(chain: A2aChainStatus, tenant_id: &str) -> Option<A2aChainStatus> {
+    let in_chain = chain.initiated_by_tenant == tenant_id
+        || chain
+            .dispatches
+            .iter()
+            .any(|d| d.source_tenant_id == tenant_id || d.target_tenant_id == tenant_id);
+    in_chain.then_some(chain)
+}
+
 /// Get Bifrost base URL from environment or use K8s service DNS
 fn bifrost_base_url() -> String {
     std::env::var("BIFROST_URL")
         .unwrap_or_else(|_| "http://bifrost.asgard.svc:8100".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    //! A chain's dispatches carry message summaries between tenants. The
+    //! chain id travels in responses, so knowing one must not be enough to
+    //! read a chain the caller's tenant is not part of.
+
+    use super::*;
+    use mimir_core_ai::models::a2a::A2aDispatchAudit;
+
+    fn dispatch(source: &str, target: &str) -> A2aDispatchAudit {
+        A2aDispatchAudit {
+            id: "d1".to_string(),
+            chain_id: Some("c1".to_string()),
+            parent_dispatch_id: None,
+            chain_step: 1,
+            timestamp: None,
+            source_tenant_id: source.to_string(),
+            source_agent_id: "agent_x".to_string(),
+            source_session_id: None,
+            target_tenant_id: target.to_string(),
+            target_agent_id: "agent_y".to_string(),
+            target_session_id: None,
+            message_summary: Some("summary".to_string()),
+            pii_redaction_applied: false,
+            pii_fields_redacted: None,
+            status: "delivered".to_string(),
+            error_message: None,
+        }
+    }
+
+    fn chain_started_by_a_to_b() -> A2aChainStatus {
+        A2aChainStatus {
+            chain_id: "c1".to_string(),
+            status: "active".to_string(),
+            current_step: 1,
+            max_steps: 5,
+            initiated_by_tenant: "tenant_a".to_string(),
+            initiated_by_agent: "agent_x".to_string(),
+            dispatches: vec![dispatch("tenant_a", "tenant_b")],
+        }
+    }
+
+    #[test]
+    fn a_tenant_outside_the_chain_does_not_see_it() {
+        assert!(chain_for_tenant(chain_started_by_a_to_b(), "tenant_c").is_none());
+    }
+
+    #[test]
+    fn the_tenant_that_started_the_chain_sees_it() {
+        assert!(chain_for_tenant(chain_started_by_a_to_b(), "tenant_a").is_some());
+    }
+
+    #[test]
+    fn a_tenant_the_chain_dispatched_to_sees_it() {
+        assert!(chain_for_tenant(chain_started_by_a_to_b(), "tenant_b").is_some());
+    }
 }

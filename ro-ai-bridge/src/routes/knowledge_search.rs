@@ -526,6 +526,33 @@ fn icd_code_variants(q: &str) -> Vec<String> {
     variants
 }
 
+/// SQL text and the values for its `?` placeholders, in order.
+#[derive(Debug)]
+struct BoundSql {
+    sql: String,
+    binds: Vec<String>,
+}
+
+type MySqlQuery<'q> = sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>;
+
+/// `query` with `binds` bound to its placeholders, in order.
+fn bind_all<'q>(mut query: MySqlQuery<'q>, binds: &'q [String]) -> MySqlQuery<'q> {
+    for value in binds {
+        query = query.bind(value.as_str());
+    }
+    query
+}
+
+/// The ICD-10 codes whose English label contains a PrimeKG disease name.
+fn icd_codes_by_name_sql(name: &str) -> BoundSql {
+    BoundSql {
+        sql: "SELECT code FROM icd10_codes WHERE tenant_id IS NULL \
+              AND en_label LIKE ? ORDER BY code LIMIT 3"
+            .to_string(),
+        binds: vec![format!("%{name}%")],
+    }
+}
+
 // ── per-KB workers ────────────────────────────────────────────────────────
 
 /// Multi-segment ICD wrapper: split the user query into clinical segments
@@ -581,44 +608,42 @@ async fn icd10_search_multi(pool: &DbPool, q_raw: &str, k: i64) -> KbResult {
     }
 }
 
-async fn icd10_search(pool: &DbPool, q_en: &str, q_raw: &str, k: i64) -> KbResult {
-    let t0 = Instant::now();
-    let q_en_safe  = q_en.replace('\'', "''");
-    let q_raw_safe = q_raw.replace('\'', "''");
-    let variants = icd_code_variants(&q_en_safe);
+/// The ICD-10 lookup: code prefixes, English label words, Thai label.
+fn icd10_sql(q_en: &str, q_raw: &str, k: i64) -> BoundSql {
+    let variants = icd_code_variants(q_en);
+    let mut binds = Vec::new();
     // Build the WHERE clauses:
     //   - `code` and `en_label` use the English/canonical form (q_en).
     //   - `th_label` uses the raw user query (q_raw) so Thai disease
     //     names still substring-match the Thai column (avoids a regression
     //     where Thai aliases that rewrite to English bypass th_label hits).
-    let mut code_likes: Vec<String> = variants
-        .iter()
-        .map(|v| format!("code LIKE '{v}%'"))
-        .collect();
+    let mut clauses: Vec<String> = Vec::new();
+    for v in &variants {
+        clauses.push("code LIKE ?".to_string());
+        binds.push(format!("{v}%"));
+    }
     // en_label match: try the literal whole-phrase substring first AND
     // an AND-of-word-substring form. Whole-phrase wins when the label
     // has the exact wording ("Sleep apnoea"); AND-of-words wins when the
     // label has a parenthetical in the middle ("Essential (primary)
     // hypertension" — exact "essential hypertension" substring fails but
     // both words present succeeds). Tokens <3 chars (a/of/to) are dropped.
-    let words: Vec<&str> = q_en_safe
+    let words: Vec<&str> = q_en
         .split_whitespace()
         .filter(|w| w.len() >= 3 && w.is_ascii())
         .collect();
-    let en_clause = if words.len() >= 2 {
-        let and_words = words
-            .iter()
-            .map(|w| format!("en_label LIKE '%{w}%'"))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        format!("(en_label LIKE '%{q_en_safe}%' OR ({and_words}))")
+    binds.push(format!("%{q_en}%"));
+    if words.len() >= 2 {
+        let and_words = vec!["en_label LIKE ?"; words.len()].join(" AND ");
+        clauses.push(format!("(en_label LIKE ? OR ({and_words}))"));
+        binds.extend(words.iter().map(|w| format!("%{w}%")));
     } else {
-        format!("en_label LIKE '%{q_en_safe}%'")
-    };
-    code_likes.push(en_clause);
-    code_likes.push(format!("th_label LIKE '%{q_raw_safe}%'"));
-    let where_clause = code_likes.join(" OR ");
-    let order_pivot = variants.last().cloned().unwrap_or_else(|| q_en_safe.clone());
+        clauses.push("en_label LIKE ?".to_string());
+    }
+    clauses.push("th_label LIKE ?".to_string());
+    binds.push(format!("%{q_raw}%"));
+    let where_clause = clauses.join(" OR ");
+    let pivot = variants.last().cloned().unwrap_or_else(|| q_en.to_string());
     // ORDER BY priority:
     //   1. exact-code match
     //   2. code-prefix match
@@ -634,15 +659,24 @@ async fn icd10_search(pool: &DbPool, q_en: &str, q_raw: &str, k: i64) -> KbResul
     let sql = format!(
         "SELECT code, en_label, th_label, chapter FROM icd10_codes \
          WHERE tenant_id IS NULL AND ({where_clause}) \
-         ORDER BY (code = '{pivot}') DESC, \
-                  (code LIKE '{pivot}%') DESC, \
-                  (en_label LIKE '%{q_en_safe}%') DESC, \
-                  (th_label LIKE '%{q_raw_safe}%') DESC, \
+         ORDER BY (code = ?) DESC, \
+                  (code LIKE ?) DESC, \
+                  (en_label LIKE ?) DESC, \
+                  (th_label LIKE ?) DESC, \
                   CHAR_LENGTH(code) ASC, \
-                  code LIMIT {k}",
-        pivot = order_pivot, k = k,
+                  code LIMIT {k}"
     );
-    let items = match sqlx::query(&sql).fetch_all(pool).await {
+    binds.push(pivot.clone());
+    binds.push(format!("{pivot}%"));
+    binds.push(format!("%{q_en}%"));
+    binds.push(format!("%{q_raw}%"));
+    BoundSql { sql, binds }
+}
+
+async fn icd10_search(pool: &DbPool, q_en: &str, q_raw: &str, k: i64) -> KbResult {
+    let t0 = Instant::now();
+    let BoundSql { sql, binds } = icd10_sql(q_en, q_raw, k);
+    let items = match bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await {
         Ok(rs) => rs.iter().map(|r| {
             let code: String = r.get("code");
             // ICD-10 canonical published form has a `.` between the
@@ -689,17 +723,23 @@ fn icd_format_code(code: &str) -> String {
     }
 }
 
+/// The TPC procedure codes lookup.
+fn tpc_sql(q: &str, k: i64) -> BoundSql {
+    BoundSql {
+        sql: format!(
+            "SELECT code, en_label, chapter FROM tpc_codes \
+             WHERE tenant_id IS NULL AND \
+                   (code LIKE ? OR en_label LIKE ?) \
+             ORDER BY (code = ?) DESC, (code LIKE ?) DESC, code LIMIT {k}"
+        ),
+        binds: vec![format!("{q}%"), format!("%{q}%"), q.to_string(), format!("{q}%")],
+    }
+}
+
 async fn tpc_search(pool: &DbPool, q: &str, k: i64) -> KbResult {
     let t0 = Instant::now();
-    let q_safe = q.replace('\'', "''");
-    let sql = format!(
-        "SELECT code, en_label, chapter FROM tpc_codes \
-         WHERE tenant_id IS NULL AND \
-               (code LIKE '{q}%' OR en_label LIKE '%{q}%') \
-         ORDER BY (code = '{q}') DESC, (code LIKE '{q}%') DESC, code LIMIT {k}",
-        q = q_safe, k = k,
-    );
-    let items = match sqlx::query(&sql).fetch_all(pool).await {
+    let BoundSql { sql, binds } = tpc_sql(q, k);
+    let items = match bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await {
         Ok(rs) => rs.iter().map(|r| json!({
             "code": r.get::<String,_>("code"),
             "en_label": r.try_get::<String,_>("en_label").unwrap_or_default(),
@@ -714,19 +754,31 @@ async fn tpc_search(pool: &DbPool, q: &str, k: i64) -> KbResult {
     }
 }
 
-async fn loinc_search(pool: &DbPool, q: &str, k: i64) -> KbResult {
-    let t0 = Instant::now();
-    let q_safe = q.replace('\'', "''");
+/// The LOINC codes lookup.
+fn loinc_sql(q: &str, k: i64) -> BoundSql {
     // LIKE rather than FULLTEXT here — query terms may be partial codes ("2160")
     // that wouldn't match a word-boundary FULLTEXT.
-    let sql = format!(
-        "SELECT loinc_num, long_common_name, class, status FROM loinc_codes \
-         WHERE tenant_id IS NULL AND \
-               (loinc_num LIKE '{q}%' OR long_common_name LIKE '%{q}%' OR short_name LIKE '%{q}%') \
-         ORDER BY (loinc_num = '{q}') DESC, (loinc_num LIKE '{q}%') DESC LIMIT {k}",
-        q = q_safe, k = k,
-    );
-    let items = match sqlx::query(&sql).fetch_all(pool).await {
+    BoundSql {
+        sql: format!(
+            "SELECT loinc_num, long_common_name, class, status FROM loinc_codes \
+             WHERE tenant_id IS NULL AND \
+                   (loinc_num LIKE ? OR long_common_name LIKE ? OR short_name LIKE ?) \
+             ORDER BY (loinc_num = ?) DESC, (loinc_num LIKE ?) DESC LIMIT {k}"
+        ),
+        binds: vec![
+            format!("{q}%"),
+            format!("%{q}%"),
+            format!("%{q}%"),
+            q.to_string(),
+            format!("{q}%"),
+        ],
+    }
+}
+
+async fn loinc_search(pool: &DbPool, q: &str, k: i64) -> KbResult {
+    let t0 = Instant::now();
+    let BoundSql { sql, binds } = loinc_sql(q, k);
+    let items = match bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await {
         Ok(rs) => rs.iter().map(|r| json!({
             "loinc_num": r.get::<String,_>("loinc_num"),
             "long_common_name": r.get::<String,_>("long_common_name"),
@@ -742,18 +794,24 @@ async fn loinc_search(pool: &DbPool, q: &str, k: i64) -> KbResult {
     }
 }
 
-async fn tmt_search(pool: &DbPool, q: &str, k: i64) -> KbResult {
-    let t0 = Instant::now();
-    let q_safe = q.replace('\'', "''");
+/// The TMT medicines lookup.
+fn tmt_sql(q: &str, k: i64) -> BoundSql {
     // FULLTEXT — TMT FSN is descriptive paragraph-ish (brand + manufacturer +
     // generic + dose form), word-boundary matching is the right tool.
-    let sql = format!(
-        "SELECT tmt_id, concept_type, fsn FROM tmt_codes \
-         WHERE tenant_id IS NULL AND MATCH(fsn) AGAINST('{q}' IN NATURAL LANGUAGE MODE) \
-         LIMIT {k}",
-        q = q_safe, k = k,
-    );
-    let items = match sqlx::query(&sql).fetch_all(pool).await {
+    BoundSql {
+        sql: format!(
+            "SELECT tmt_id, concept_type, fsn FROM tmt_codes \
+             WHERE tenant_id IS NULL AND MATCH(fsn) AGAINST(? IN NATURAL LANGUAGE MODE) \
+             LIMIT {k}"
+        ),
+        binds: vec![q.to_string()],
+    }
+}
+
+async fn tmt_search(pool: &DbPool, q: &str, k: i64) -> KbResult {
+    let t0 = Instant::now();
+    let BoundSql { sql, binds } = tmt_sql(q, k);
+    let items = match bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await {
         Ok(rs) => rs.iter().map(|r| json!({
             "tmt_id": r.get::<String,_>("tmt_id"),
             "concept_type": r.get::<String,_>("concept_type"),
@@ -768,16 +826,22 @@ async fn tmt_search(pool: &DbPool, q: &str, k: i64) -> KbResult {
     }
 }
 
+/// The TMLT lab codes lookup.
+fn tmlt_sql(q: &str, k: i64) -> BoundSql {
+    BoundSql {
+        sql: format!(
+            "SELECT tmlt_id, concept_type, fsn FROM tmlt_codes \
+             WHERE tenant_id IS NULL AND MATCH(fsn) AGAINST(? IN NATURAL LANGUAGE MODE) \
+             LIMIT {k}"
+        ),
+        binds: vec![q.to_string()],
+    }
+}
+
 async fn tmlt_search(pool: &DbPool, q: &str, k: i64) -> KbResult {
     let t0 = Instant::now();
-    let q_safe = q.replace('\'', "''");
-    let sql = format!(
-        "SELECT tmlt_id, concept_type, fsn FROM tmlt_codes \
-         WHERE tenant_id IS NULL AND MATCH(fsn) AGAINST('{q}' IN NATURAL LANGUAGE MODE) \
-         LIMIT {k}",
-        q = q_safe, k = k,
-    );
-    let items = match sqlx::query(&sql).fetch_all(pool).await {
+    let BoundSql { sql, binds } = tmlt_sql(q, k);
+    let items = match bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await {
         Ok(rs) => rs.iter().map(|r| json!({
             "tmlt_id": r.get::<String,_>("tmlt_id"),
             "concept_type": r.get::<String,_>("concept_type"),
@@ -901,12 +965,8 @@ async fn symptom_search_impl(pool: &DbPool, q_canonical: &str, k: i64) -> Result
         if name.is_empty() {
             continue;
         }
-        let name_safe = name.replace('\'', "''");
-        let icd_sql = format!(
-            "SELECT code FROM icd10_codes WHERE tenant_id IS NULL \
-             AND en_label LIKE '%{name_safe}%' ORDER BY code LIMIT 3"
-        );
-        let icd_codes: Vec<String> = sqlx::query(&icd_sql)
+        let icd = icd_codes_by_name_sql(&name);
+        let icd_codes: Vec<String> = bind_all(sqlx::query(&icd.sql), &icd.binds)
             .fetch_all(pool)
             .await
             .map(|rs| {
@@ -1073,4 +1133,88 @@ async fn embed_and_qdrant_pubmed(text: &str, k: usize) -> Result<Vec<JsonValue>,
             "score": h.get("score"),
         })
     }).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    //! The search text is the caller's. It must reach the database only as a
+    //! bound value, never as part of the SQL text.
+
+    use super::*;
+
+    /// Search text with quotes, a backslash and SQL words in it.
+    const HOSTILE: &str = "x\\' OR 1=1 -- ";
+
+    fn assert_bound(b: &BoundSql, what: &str) {
+        assert!(
+            !b.sql.contains("OR 1=1"),
+            "{what}: the search text is in the SQL itself: {}",
+            b.sql
+        );
+        assert_eq!(
+            b.sql.matches('?').count(),
+            b.binds.len(),
+            "{what}: one value per placeholder: {}",
+            b.sql
+        );
+        assert!(
+            b.binds.iter().any(|v| v.contains("OR 1=1")),
+            "{what}: the search text must be bound: {:?}",
+            b.binds
+        );
+    }
+
+    #[test]
+    fn icd10_binds_the_search_text() {
+        assert_bound(&icd10_sql(HOSTILE, HOSTILE, 3), "icd10");
+    }
+
+    #[test]
+    fn tpc_binds_the_search_text() {
+        assert_bound(&tpc_sql(HOSTILE, 3), "tpc");
+    }
+
+    #[test]
+    fn loinc_binds_the_search_text() {
+        assert_bound(&loinc_sql(HOSTILE, 3), "loinc");
+    }
+
+    #[test]
+    fn tmt_binds_the_search_text() {
+        assert_bound(&tmt_sql(HOSTILE, 3), "tmt");
+    }
+
+    #[test]
+    fn tmlt_binds_the_search_text() {
+        assert_bound(&tmlt_sql(HOSTILE, 3), "tmlt");
+    }
+
+    #[test]
+    fn icd_codes_by_disease_name_bind_the_name() {
+        assert_bound(&icd_codes_by_name_sql(HOSTILE), "icd by name");
+    }
+
+    #[test]
+    fn icd10_matches_english_words_and_the_thai_text() {
+        let b = icd10_sql("sleep apnoea", "หยุดหายใจขณะหลับ", 3);
+        for wanted in ["%sleep apnoea%", "%sleep%", "%apnoea%", "%หยุดหายใจขณะหลับ%"] {
+            assert!(
+                b.binds.iter().any(|v| v == wanted),
+                "{wanted} missing from {:?}",
+                b.binds
+            );
+        }
+    }
+
+    #[test]
+    fn icd10_matches_a_dotted_code_and_its_stored_form() {
+        let b = icd10_sql("J18.9", "J18.9", 3);
+        for wanted in ["J18.9%", "J189%", "J189"] {
+            assert!(
+                b.binds.iter().any(|v| v == wanted),
+                "{wanted} missing from {:?}",
+                b.binds
+            );
+        }
+    }
 }
