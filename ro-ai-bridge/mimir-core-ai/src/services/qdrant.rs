@@ -325,9 +325,10 @@ impl QdrantService {
         Ok(res)
     }
 
+    /// Delete point `point_id`, waiting until Qdrant has applied the delete.
     pub async fn delete_point(&self, collection_name: &str, point_id: u64) -> Result<()> {
         let url = format!(
-            "{}/collections/{}/points/delete",
+            "{}/collections/{}/points/delete?wait=true",
             self.base_url, collection_name
         );
         let body = json!({
@@ -341,6 +342,96 @@ impl QdrantService {
             return Err(anyhow::anyhow!("Failed to delete point: {}", error));
         }
 
+        Ok(())
+    }
+
+    /// The tenant named in the payload of point `point_id`. `None` when the
+    /// id holds no point, the collection does not exist, or the payload
+    /// names no tenant.
+    pub async fn point_tenant(&self, collection_name: &str, point_id: u64) -> Result<Option<String>> {
+        let url = format!("{}/collections/{}/points", self.base_url, collection_name);
+        let body = json!({
+            "ids": [point_id],
+            "with_payload": ["tenant_id"],
+            "with_vector": false,
+        });
+        let resp = self.client.post(&url).json(&body).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let error = resp.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!("Failed to read point {} ({}): {}", point_id, status, error));
+        }
+        let found: serde_json::Value = resp.json().await?;
+        let points = found["result"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("Point read: Qdrant sent no result list"))?;
+        Ok(points
+            .iter()
+            .find(|p| p["id"].as_u64() == Some(point_id))
+            .and_then(|p| p["payload"]["tenant_id"].as_str())
+            .map(str::to_string))
+    }
+
+    /// Delete point `point_id` only if its payload names `tenant_id`, waiting
+    /// until Qdrant has applied the delete. A point of another tenant stays.
+    pub async fn delete_tenant_point(
+        &self,
+        collection_name: &str,
+        point_id: u64,
+        tenant_id: &str,
+    ) -> Result<()> {
+        self.delete_by_filter(
+            collection_name,
+            json!({
+                "must": [
+                    {"has_id": [point_id]},
+                    {"key": "tenant_id", "match": {"value": tenant_id}},
+                ]
+            }),
+        )
+        .await
+    }
+
+    /// Delete every point of source `source_id` of tenant `tenant_id`,
+    /// waiting until Qdrant has applied the delete. Older points may hold the
+    /// source id as text, so both forms match. A collection that does not
+    /// exist holds no points.
+    pub async fn delete_source_points(
+        &self,
+        collection_name: &str,
+        tenant_id: &str,
+        source_id: i64,
+    ) -> Result<()> {
+        self.delete_by_filter(
+            collection_name,
+            json!({
+                "must": [{"key": "tenant_id", "match": {"value": tenant_id}}],
+                "should": [
+                    {"key": "source_id", "match": {"value": source_id}},
+                    {"key": "source_id", "match": {"value": source_id.to_string()}},
+                ]
+            }),
+        )
+        .await
+    }
+
+    async fn delete_by_filter(&self, collection_name: &str, filter: serde_json::Value) -> Result<()> {
+        let url = format!(
+            "{}/collections/{}/points/delete?wait=true",
+            self.base_url, collection_name
+        );
+        let resp = self.client.post(&url).json(&json!({ "filter": filter })).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let error = resp.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!("Failed to delete points ({}): {}", status, error));
+        }
         Ok(())
     }
 

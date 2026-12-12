@@ -69,7 +69,7 @@ pub(crate) async fn download_from_s3(config: &Config, s3_key: &str) -> anyhow::R
 }
 
 /// Helper to create an S3 bucket client from centralized Config.
-fn create_s3_bucket(config: &Config) -> Result<Box<Bucket>, (StatusCode, Json<Value>)> {
+pub(super) fn create_s3_bucket(config: &Config) -> Result<Box<Bucket>, (StatusCode, Json<Value>)> {
     let region = Region::Custom {
         region: config.s3_region.clone(),
         endpoint: config.s3_endpoint.clone(),

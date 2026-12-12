@@ -431,10 +431,42 @@ async fn delete_vector_handler(
     State(_pool): State<DbPool>,
     Path(id): Path<u64>,
 ) -> impl IntoResponse {
-    let qdrant = QdrantService::new();
-    let _tenant_id = extract_tenant_id(&headers);
+    let tenant_id = extract_tenant_id(&headers).to_string();
+    remove_tenant_point(&QdrantService::new(), "source_chunks", &tenant_id, id).await
+}
 
-    match qdrant.delete_point("source_chunks", id).await {
+/// Delete point `id` of `collection` when it belongs to `tenant_id`.
+///
+/// A point of another tenant, a point whose payload names no tenant and a
+/// missing point all answer 404 and stay as they are; the answer never names
+/// another tenant. The delete itself is limited to the tenant too, and waits
+/// until Qdrant has applied it.
+pub(crate) async fn remove_tenant_point(
+    qdrant: &QdrantService,
+    collection: &str,
+    tenant_id: &str,
+    id: u64,
+) -> axum::response::Response {
+    match qdrant.point_tenant(collection, id).await {
+        Ok(Some(owner)) if owner == tenant_id => {}
+        Ok(_) => {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Point not found"})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            error!("vector delete: could not read point {} in {}: {}", id, collection, e);
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"error": "Could not read the point; nothing was deleted"})),
+            )
+                .into_response();
+        }
+    }
+
+    match qdrant.delete_tenant_point(collection, id, tenant_id).await {
         Ok(_) => (
             axum::http::StatusCode::OK,
             Json(serde_json::json!({"status": "success"})),
@@ -908,5 +940,116 @@ mod tests {
         let (status, body, _) = embed_two_chunks(&server).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
         assert_eq!(body["embedded"], 2);
+    }
+
+    // ── DELETE /vector/{id} deletes only a point of the caller's tenant ───
+    //
+    // A point id is only a number, so any caller can name any point. The
+    // delete must read the point's owner first and leave another tenant's
+    // point exactly as it is.
+
+    /// A Qdrant whose point read answers `existing` with `read_status`, and
+    /// which must receive exactly `deletes` delete calls.
+    async fn fake_qdrant_for_delete(
+        read_status: u16,
+        existing: serde_json::Value,
+        deletes: u64,
+    ) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/collections/{COLLECTION}/points")))
+            .respond_with(
+                ResponseTemplate::new(read_status)
+                    .set_body_json(serde_json::json!({"result": existing, "status": "ok"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/collections/{COLLECTION}/points/delete")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"result": {"status": "completed"}, "status": "ok"})),
+            )
+            .expect(deletes)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// tenant_a deletes point 5. Returns the status and the JSON body.
+    async fn delete_point_five(server: &MockServer) -> (StatusCode, serde_json::Value) {
+        let qdrant = QdrantService::with_base_url(&server.uri());
+        let resp = remove_tenant_point(&qdrant, COLLECTION, "tenant_a", 5).await;
+        let status = resp.status();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, body)
+    }
+
+    /// The delete requests the fake Qdrant received.
+    async fn delete_requests(server: &MockServer) -> Vec<wiremock::Request> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.url.path().ends_with("/points/delete"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn refuses_to_delete_a_point_of_another_tenant_and_leaves_it() {
+        let server = fake_qdrant_for_delete(200, serde_json::json!([point(5, "tenant_b", 1)]), 0).await;
+        let (status, body) = delete_point_five(&server).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+        assert!(delete_requests(&server).await.is_empty(), "another tenant's point was deleted");
+        assert!(
+            !body.to_string().contains("tenant_b"),
+            "the caller must not learn another tenant's id: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deletes_its_own_point_scoped_to_the_tenant_and_waits() {
+        let server = fake_qdrant_for_delete(200, serde_json::json!([point(5, "tenant_a", 1)]), 1).await;
+        let (status, body) = delete_point_five(&server).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let sent = delete_requests(&server).await;
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].url.query_pairs().any(|(k, v)| k == "wait" && v == "true"),
+            "the delete must wait until Qdrant has applied it: {}",
+            sent[0].url
+        );
+        let filter: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        let text = filter.to_string();
+        assert!(
+            text.contains("\"has_id\":[5]") && text.contains("\"tenant_id\"") && text.contains("tenant_a"),
+            "the delete itself must name the point and the tenant: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_point_answers_404_and_deletes_nothing() {
+        let server = fake_qdrant_for_delete(200, serde_json::json!([]), 0).await;
+        let (status, body) = delete_point_five(&server).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    }
+
+    #[tokio::test]
+    async fn a_point_with_no_readable_tenant_is_not_deleted() {
+        let server = fake_qdrant_for_delete(200, serde_json::json!([{"id": 5, "payload": {}}]), 0).await;
+        let (status, body) = delete_point_five(&server).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    }
+
+    #[tokio::test]
+    async fn refuses_to_delete_when_the_owner_cannot_be_read() {
+        let server = fake_qdrant_for_delete(500, serde_json::json!(null), 0).await;
+        let (status, body) = delete_point_five(&server).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
     }
 }
