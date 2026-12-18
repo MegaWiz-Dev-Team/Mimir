@@ -593,9 +593,9 @@ async fn embed_chunks(
     // silently returned `Vec::new()` whenever MariaDB raised
     // ER_BAD_FIELD_ERROR — every embed-chunks call appeared to succeed with
     // zero chunks even when chunks were present.
-    let chunks_result: Result<Vec<(i64, String, i64)>, sqlx::Error> = if let Some(sid) = payload.source_id {
+    let chunks_result: Result<Vec<(i64, String, i64, String)>, sqlx::Error> = if let Some(sid) = payload.source_id {
         sqlx::query_as(
-            "SELECT c.id, c.content, c.source_id \
+            "SELECT c.id, c.content, c.source_id, d.name \
              FROM chunks c JOIN data_sources d ON c.source_id = d.id \
              WHERE c.source_id = ? AND d.tenant_id = ?",
         )
@@ -605,7 +605,7 @@ async fn embed_chunks(
         .await
     } else {
         sqlx::query_as(
-            "SELECT c.id, c.content, c.source_id \
+            "SELECT c.id, c.content, c.source_id, d.name \
              FROM chunks c JOIN data_sources d ON c.source_id = d.id \
              WHERE d.tenant_id = ?",
         )
@@ -614,8 +614,11 @@ async fn embed_chunks(
         .await
     };
 
-    let chunks = match chunks_result {
-        Ok(c) => c,
+    let chunks: Vec<EmbedChunk> = match chunks_result {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(id, content, source_id, title)| EmbedChunk { id, content, source_id, title })
+            .collect(),
         Err(e) => {
             error!("embed-chunks DB error (tenant={}): {}", tenant_id, e);
             return (
@@ -711,11 +714,41 @@ pub async fn check_chunk_point_owners(
 /// Embed `chunks` (id, content, source_id) of `tenant_id` and upsert them into
 /// `collection`, one point per chunk, the point id being the chunk id.
 /// `embed` turns a batch of texts into one vector each.
+/// A chunk to embed: its id (also its point id), text, source and the
+/// source's name, which every point carries as its title.
+#[derive(Debug, Clone)]
+pub(crate) struct EmbedChunk {
+    pub id: i64,
+    pub content: String,
+    pub source_id: i64,
+    pub title: String,
+}
+
+/// The payload of a `source_chunks` point. Every writer of chunk points
+/// builds it here, so no writer can leave the title out: search shows the
+/// title to the model, and a chunk without one comes back as "Unknown".
+pub(crate) fn chunk_point_payload(
+    content: &str,
+    chunk_id: i64,
+    source_id: i64,
+    tenant_id: &str,
+    title: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "content": content,
+        "chunk_id": chunk_id,
+        "source_id": source_id,
+        "tenant_id": tenant_id,
+        "title": title,
+        "is_active": true,
+    })
+}
+
 async fn embed_and_upsert<E, Fut>(
     qdrant: &QdrantService,
     collection: &str,
     tenant_id: &str,
-    chunks: &[(i64, String, i64)],
+    chunks: &[EmbedChunk],
     embed: E,
 ) -> axum::response::Response
 where
@@ -724,7 +757,7 @@ where
 {
     // Check every id before embedding anything, and write nothing if one of
     // them holds a point of another tenant or source.
-    let ids = chunks.iter().map(|(id, _, source_id)| (*id, *source_id));
+    let ids = chunks.iter().map(|c| (c.id, c.source_id));
     if let Err(refusal) = check_chunk_point_owners(qdrant, collection, tenant_id, ids).await {
         error!(
             "embed-chunks refused (tenant={}, collection={}): {}",
@@ -754,7 +787,7 @@ where
     for chunk_batch in chunks.chunks(batch_size) {
         let texts: Vec<String> = chunk_batch
             .iter()
-            .map(|(_, content, _)| content.clone())
+            .map(|c| c.content.clone())
             .collect();
         match embed(texts).await {
             Ok(vecs) => all_vectors.extend(vecs),
@@ -770,17 +803,11 @@ where
 
     // Build points
     let mut points = Vec::new();
-    for (i, (chunk_id, content, source_id)) in chunks.iter().enumerate() {
+    for (i, c) in chunks.iter().enumerate() {
         points.push(serde_json::json!({
-            "id": *chunk_id as u64,
+            "id": c.id as u64,
             "vector": { "dense": all_vectors[i] },
-            "payload": {
-                "content": content,
-                "chunk_id": chunk_id,
-                "source_id": source_id,
-                "tenant_id": tenant_id,
-                "is_active": true,
-            }
+            "payload": chunk_point_payload(&c.content, c.id, c.source_id, tenant_id, &c.title),
         }));
     }
 
@@ -864,11 +891,56 @@ mod tests {
         server
     }
 
+    fn two_chunks() -> Vec<EmbedChunk> {
+        [(10, "first"), (11, "second")]
+            .into_iter()
+            .map(|(id, text)| EmbedChunk {
+                id,
+                content: text.to_string(),
+                source_id: 1,
+                title: "Care guide 1".to_string(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_point_carries_its_source_title() {
+        let server = fake_qdrant(200, serde_json::json!([]), 1).await;
+        let (status, body, _) = embed_two_chunks(&server).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let upserts: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(upserts.len(), 1);
+        let points = upserts[0]["points"].as_array().unwrap();
+        assert_eq!(points.len(), 2);
+        for p in points {
+            assert_eq!(p["payload"]["title"], "Care guide 1", "point: {p}");
+            assert_eq!(p["payload"]["tenant_id"], "tenant_a");
+        }
+    }
+
+    #[test]
+    fn chunk_payload_has_every_field_search_reads() {
+        let p = chunk_point_payload("text", 5, 2, "tenant_a", "Doc two");
+        assert_eq!(p["content"], "text");
+        assert_eq!(p["chunk_id"], 5);
+        assert_eq!(p["source_id"], 2);
+        assert_eq!(p["tenant_id"], "tenant_a");
+        assert_eq!(p["title"], "Doc two");
+        assert_eq!(p["is_active"], true);
+    }
+
     /// Embeds chunks 10 and 11 of tenant_a, source 1. Returns the status, the
     /// JSON body and how many times the embedder was called.
     async fn embed_two_chunks(server: &MockServer) -> (StatusCode, serde_json::Value, usize) {
         let qdrant = QdrantService::with_base_url(&server.uri());
-        let chunks = vec![(10, "first".to_string(), 1), (11, "second".to_string(), 1)];
+        let chunks = two_chunks();
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
         let resp = embed_and_upsert(&qdrant, COLLECTION, "tenant_a", &chunks, move |texts: Vec<String>| {

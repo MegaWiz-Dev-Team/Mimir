@@ -277,7 +277,7 @@ async fn search_handler(
             let step_start = Instant::now();
             match tokio::time::timeout(
                 std::time::Duration::from_secs(SOURCE_TIMEOUT_SECS),
-                fetch_vector(&query, &tenant_id, &embed_model, &collections, limit, &filters, alpha, threshold),
+                fetch_vector(&pool, &query, &tenant_id, &embed_model, &collections, limit, &filters, alpha, threshold),
             )
             .await
             {
@@ -597,6 +597,7 @@ fn resolve_active_sources(sources: &Option<Vec<String>>) -> ActiveSources {
 /// Fetch results from Qdrant vector search across specified collections.
 /// Source_id filtering is pushed to Qdrant query level for correct top-K at scale.
 async fn fetch_vector(
+    pool: &DbPool,
     query: &str,
     tenant_id: &str,
     model: &str,
@@ -633,7 +634,72 @@ async fn fetch_vector(
         }
     }
 
+    fill_missing_titles(pool, tenant_id, &mut results).await;
     results
+}
+
+// ── Titles for chunks stored without one ─────────────
+
+/// True when the point's payload names the result itself (a Q&A question,
+/// a title or an entity name). Without one the result reads "Unknown".
+fn has_payload_title(r: &RetrievalResult) -> bool {
+    ["question", "title", "name"]
+        .iter()
+        .any(|k| r.metadata.get(*k).and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()))
+}
+
+fn payload_source_id(r: &RetrievalResult) -> Option<i64> {
+    match r.metadata.get("source_id")? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Source ids of the results that have no title of their own, each once.
+fn source_ids_missing_title(results: &[RetrievalResult]) -> Vec<i64> {
+    let mut ids: Vec<i64> = results
+        .iter()
+        .filter(|r| !has_payload_title(r))
+        .filter_map(payload_source_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Title each result that has none with the name of its source.
+fn apply_source_titles(results: &mut [RetrievalResult], names: &std::collections::HashMap<i64, String>) {
+    for r in results.iter_mut().filter(|r| !has_payload_title(r)) {
+        if let Some(name) = payload_source_id(r).and_then(|id| names.get(&id)) {
+            r.title = name.clone();
+        }
+    }
+}
+
+/// Points written before chunk titles were stored carry no title, so they
+/// all came back as "Unknown": the model saw no document names and the
+/// tree search could not match them to documents. Look the names up in
+/// one query, limited to the caller's tenant. On a database error the
+/// results keep the titles they had.
+async fn fill_missing_titles(pool: &DbPool, tenant_id: &str, results: &mut [RetrievalResult]) {
+    let ids = source_ids_missing_title(results);
+    if ids.is_empty() {
+        return;
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT id, name FROM data_sources WHERE tenant_id = ? AND id IN ({})",
+        placeholders
+    );
+    let mut q = sqlx::query_as::<_, (i64, String)>(&sql).bind(tenant_id);
+    for id in &ids {
+        q = q.bind(id);
+    }
+    match q.fetch_all(pool).await {
+        Ok(rows) => apply_source_titles(results, &rows.into_iter().collect()),
+        Err(e) => warn!(error = %e, "Could not read source names for untitled chunks"),
+    }
 }
 
 /// Fetch results from the Knowledge Graph.
@@ -831,7 +897,7 @@ pub async fn run_parallel_search_filtered(
         async {
             match tokio::time::timeout(
                 std::time::Duration::from_secs(SOURCE_TIMEOUT_SECS),
-                fetch_vector(query, tenant_id, &embed_model, &collections, limit, filters, alpha, threshold),
+                fetch_vector(pool, query, tenant_id, &embed_model, &collections, limit, filters, alpha, threshold),
             )
             .await
             {
@@ -903,6 +969,52 @@ pub async fn run_parallel_search_filtered(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // ── titles for chunks stored without one ─────────
+
+    fn hit(payload: Value) -> RetrievalResult {
+        RetrievalResult {
+            content: "text".to_string(),
+            title: "Unknown".to_string(),
+            score: 0.5,
+            source_type: "vector".to_string(),
+            metadata: payload,
+        }
+    }
+
+    #[test]
+    fn test_untitled_chunks_get_their_source_name() {
+        let mut results = vec![
+            hit(json!({"chunk_id": 1, "source_id": 17})),
+            hit(json!({"chunk_id": 2, "source_id": "34"})),
+            hit(json!({"chunk_id": 3, "source_id": 99})),
+        ];
+        assert_eq!(source_ids_missing_title(&results), vec![17, 34, 99]);
+        let names = [(17, "Doc 17".to_string()), (34, "Doc 34".to_string())].into_iter().collect();
+        apply_source_titles(&mut results, &names);
+        assert_eq!(results[0].title, "Doc 17");
+        assert_eq!(results[1].title, "Doc 34");
+        assert_eq!(results[2].title, "Unknown", "a source of another tenant is not found and gets no name");
+    }
+
+    #[test]
+    fn test_titled_results_keep_their_own_title() {
+        let mut qa = hit(json!({"question": "What is X?", "source_id": 17}));
+        qa.title = "What is X?".to_string();
+        let mut titled = hit(json!({"title": "Stored title", "chunk_id": 4, "source_id": 17}));
+        titled.title = "Stored title".to_string();
+        let mut results = vec![qa, titled];
+        assert!(source_ids_missing_title(&results).is_empty());
+        let names = [(17, "Doc 17".to_string())].into_iter().collect();
+        apply_source_titles(&mut results, &names);
+        assert_eq!(results[0].title, "What is X?");
+        assert_eq!(results[1].title, "Stored title");
+    }
+
+    #[test]
+    fn test_blank_payload_title_counts_as_missing() {
+        assert_eq!(source_ids_missing_title(&[hit(json!({"title": "  ", "source_id": 5}))]), vec![5]);
+    }
 
     // ── SearchRequest deserialization ─────────────────
 
