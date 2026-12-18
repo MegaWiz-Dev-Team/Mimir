@@ -166,6 +166,7 @@ pub async fn run_pipeline_for_source(
     let pool_clone = pool.clone();
     let run_id_clone = run_id.clone();
     let tenant_clone = tenant_id.clone();
+    let source_title = source_name.clone();
     let provider_clone = provider.clone();
     let model_clone = model.clone();
     let prompt_version_clone = prompt_version.clone();
@@ -314,13 +315,13 @@ pub async fn run_pipeline_for_source(
                                     "values": sparse.values,
                                 }
                             },
-                            "payload": {
-                                "content": content,
-                                "chunk_id": chunk_id,
-                                "source_id": source_id,
-                                "tenant_id": tenant_clone,
-                                "is_active": true,
-                            }
+                            "payload": crate::routes::vector::chunk_point_payload(
+                                content,
+                                *chunk_id,
+                                source_id,
+                                &tenant_clone,
+                                &source_title,
+                            ),
                         }));
                     }
                     let body = json!({ "points": points });

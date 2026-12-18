@@ -95,14 +95,32 @@ pub fn rerank_results(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Deduplicate by title (keep highest scored)
-    let mut seen = std::collections::HashSet::new();
-    weighted.retain(|r| seen.insert(r.title.clone()));
+    // Deduplicate (keep highest scored)
+    dedup_by_identity(&mut weighted);
 
     // Truncate
     weighted.truncate(limit);
 
     weighted
+}
+
+/// What makes two results the same result. A chunk is its chunk id, so
+/// different chunks stay apart even when they share a title: several
+/// chunks of one document share its name, and chunks stored without a
+/// title all read "Unknown". Results without a chunk id (Q&A pairs, tree
+/// sections, graph entities) are told apart by title, as before.
+pub fn result_key(r: &RetrievalResult) -> String {
+    match r.metadata.get("chunk_id") {
+        Some(Value::Number(n)) => format!("chunk:{}", n),
+        Some(Value::String(s)) if !s.trim().is_empty() => format!("chunk:{}", s.trim()),
+        _ => format!("title:{}", r.title),
+    }
+}
+
+/// Drop duplicate results, keeping the first copy of each.
+pub fn dedup_by_identity(results: &mut Vec<RetrievalResult>) {
+    let mut seen = std::collections::HashSet::new();
+    results.retain(|r| seen.insert(result_key(r)));
 }
 
 /// Reciprocal Rank Fusion (RRF) reranking — source-type-agnostic.
@@ -155,7 +173,7 @@ pub fn rerank_results_rrf(
             let rank = (rank_0 + 1) as f32; // 1-indexed
             let rrf_score = weight / (RRF_K + rank);
 
-            rrf_scores.entry(result.title.clone())
+            rrf_scores.entry(result_key(result))
                 .and_modify(|(score, _)| *score += rrf_score)
                 .or_insert((rrf_score, (*result).clone()));
         }
@@ -204,9 +222,8 @@ pub async fn cross_encoder_rerank(
 
     results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     
-    let mut seen = std::collections::HashSet::new();
-    results.retain(|r| seen.insert(r.title.clone()));
-    
+    dedup_by_identity(&mut results);
+
     results.truncate(final_top_k);
 
     Ok(results)
@@ -409,6 +426,94 @@ mod tests {
         let ranked = rerank_results(&results, &weights, 10);
         // Graph should be first now (0.9 * 0.8 = 0.72 vs 0.9 * 0.1 = 0.09)
         assert_eq!(ranked[0].source_type, "graph");
+    }
+
+    // ── distinct chunks that share a title ────────────
+    //
+    // Chunks written without a title all come back titled "Unknown", and
+    // several chunks of one document share its name. Each chunk is its own
+    // result; only the same chunk seen twice is a duplicate.
+
+    fn make_chunk(chunk_id: i64, title: &str, score: f32) -> RetrievalResult {
+        RetrievalResult {
+            content: format!("Content of chunk {}", chunk_id),
+            title: title.to_string(),
+            score,
+            source_type: "vector".to_string(),
+            metadata: json!({"chunk_id": chunk_id, "source_id": 1}),
+        }
+    }
+
+    fn untitled_chunks() -> Vec<RetrievalResult> {
+        (1..=4).map(|i| make_chunk(i, "Unknown", 1.0 - i as f32 * 0.1)).collect()
+    }
+
+    #[test]
+    fn test_rerank_keeps_untitled_chunks_apart() {
+        let ranked = rerank_results(&untitled_chunks(), &EnsembleWeights::default(), 4);
+        assert_eq!(ranked.len(), 4, "4 different chunks must reach the caller");
+    }
+
+    #[test]
+    fn test_rerank_keeps_several_chunks_of_one_document() {
+        let results: Vec<_> = (1..=3).map(|i| make_chunk(i, "Guideline A", 0.9 - i as f32 * 0.1)).collect();
+        let ranked = rerank_results(&results, &EnsembleWeights::default(), 10);
+        assert_eq!(ranked.len(), 3);
+    }
+
+    #[test]
+    fn test_rerank_drops_the_same_chunk_seen_twice() {
+        let results = vec![
+            make_chunk(7, "Unknown", 0.9),
+            make_chunk(7, "Unknown", 0.5),
+            make_chunk(8, "Unknown", 0.4),
+        ];
+        let ranked = rerank_results(&results, &EnsembleWeights::default(), 10);
+        assert_eq!(ranked.len(), 2);
+        assert!((ranked[0].score - 0.9 * 0.5).abs() < 1e-6, "the higher-scored copy survives");
+    }
+
+    #[test]
+    fn test_rerank_treats_text_and_number_chunk_ids_alike() {
+        let mut text_id = make_chunk(7, "Unknown", 0.5);
+        text_id.metadata = json!({"chunk_id": "7"});
+        let results = vec![make_chunk(7, "Unknown", 0.9), text_id];
+        assert_eq!(rerank_results(&results, &EnsembleWeights::default(), 10).len(), 1);
+    }
+
+    #[test]
+    fn test_rrf_keeps_untitled_chunks_apart() {
+        let ranked = rerank_results_rrf(&untitled_chunks(), &EnsembleWeights::default(), 4);
+        assert_eq!(ranked.len(), 4);
+    }
+
+    #[test]
+    fn test_rrf_adds_up_the_same_chunk_seen_twice() {
+        let results = vec![make_chunk(7, "Unknown", 0.9), make_chunk(7, "Unknown", 0.5)];
+        let ranked = rerank_results_rrf(&results, &EnsembleWeights::default(), 10);
+        assert_eq!(ranked.len(), 1);
+    }
+
+    #[test]
+    fn test_dedup_by_identity_keeps_order_and_first_copy() {
+        let mut results = vec![
+            make_chunk(2, "Unknown", 0.9),
+            make_chunk(1, "Unknown", 0.8),
+            make_chunk(2, "Unknown", 0.7),
+        ];
+        dedup_by_identity(&mut results);
+        let ids: Vec<i64> = results.iter().map(|r| r.metadata["chunk_id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, vec![2, 1]);
+    }
+
+    #[test]
+    fn test_results_without_chunk_id_still_dedup_by_title() {
+        // Q&A pairs, tree sections and graph entities carry no chunk id.
+        let results = vec![
+            make_result("Same question", 0.9, "vector"),
+            make_result("Same question", 0.8, "vector"),
+        ];
+        assert_eq!(rerank_results(&results, &EnsembleWeights::default(), 10).len(), 1);
     }
 
     // ── source_distribution ───────────────────────────
